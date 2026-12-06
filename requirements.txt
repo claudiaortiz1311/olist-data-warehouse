@@ -1,0 +1,11 @@
+# Data analysis
+pandas==2.3.3
+numpy==2.0.2
+
+# Data visualization
+matplotlib==3.9.4
+seaborn==0.13.2
+
+# Interactive notebooks
+jupyter==1.1.1
+ipykernel==6.31.0
