@@ -9,3 +9,6 @@ seaborn==0.13.2
 # Interactive notebooks
 jupyter==1.1.1
 ipykernel==6.31.0
+
+psycopg2-binary
+python-dotenv
