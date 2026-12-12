@@ -1,0 +1,117 @@
+-- =====================================================
+-- OLIST DATA WAREHOUSE
+-- OLAP schema: modelo estrella (se ejecuta despues de cargar el OLTP)
+-- =====================================================
+
+DROP SCHEMA IF EXISTS olap CASCADE;
+CREATE SCHEMA olap;
+
+-- 1. DIM_DATE: una fila por cada dia con compras
+CREATE TABLE olap.dim_date AS
+SELECT DISTINCT
+    order_purchase_timestamp::date                       AS date_key,
+    EXTRACT(YEAR    FROM order_purchase_timestamp)::int  AS year,
+    EXTRACT(QUARTER FROM order_purchase_timestamp)::int  AS quarter,
+    EXTRACT(MONTH   FROM order_purchase_timestamp)::int  AS month,
+    TO_CHAR(order_purchase_timestamp, 'FMMonth')         AS month_name,
+    EXTRACT(DAY     FROM order_purchase_timestamp)::int  AS day,
+    EXTRACT(DOW     FROM order_purchase_timestamp)::int  AS weekday,
+    TO_CHAR(order_purchase_timestamp, 'FMDay')           AS weekday_name
+FROM oltp.orders
+WHERE order_purchase_timestamp IS NOT NULL;
+
+-- 2. DIM_CUSTOMER: una fila por customer_id (Olist crea uno por pedido).
+--    customer_unique_id identifica a la persona real: usarlo para contar clientes.
+--    Edad y sexo son datos SIMULADOS agregados por el grupo.
+CREATE TABLE olap.dim_customer AS
+SELECT
+    customer_id,
+    customer_unique_id,
+    customer_city   AS city,
+    customer_state  AS state,
+    customer_sex    AS sex,
+    customer_birth_date AS birth_date
+FROM oltp.customers;
+
+-- 3. DIM_PRODUCT: producto + categoria traducida (desnormalizacion)
+CREATE TABLE olap.dim_product AS
+SELECT
+    p.product_id,
+    COALESCE(t.product_category_name_english, p.product_category_name, 'sin_categoria') AS category,
+    p.product_weight_g AS weight_g,
+    (p.product_length_cm * p.product_height_cm * p.product_width_cm) AS volume_cm3
+FROM oltp.products p
+LEFT JOIN oltp.category_translation t
+    ON p.product_category_name = t.product_category_name;
+
+-- 4. DIM_SELLER
+CREATE TABLE olap.dim_seller AS
+SELECT
+    seller_id,
+    seller_city  AS city,
+    seller_state AS state
+FROM oltp.sellers;
+
+-- 5. FACT_ORDER_ITEMS: granularidad = 1 producto dentro de un pedido
+--    Pagos y resenas NO van aca: son por pedido y se duplicarian al sumar.
+CREATE TABLE olap.fact_order_items AS
+SELECT
+    oi.order_id,
+    oi.order_item_id,
+    o.order_purchase_timestamp::date AS order_date,
+    o.customer_id,
+    oi.product_id,
+    oi.seller_id,
+    o.order_status,
+    oi.price,
+    oi.freight_value,
+    (oi.price + oi.freight_value) AS total_item
+FROM oltp.order_items oi
+JOIN oltp.orders o ON oi.order_id = o.order_id;
+
+-- 6. FACT_ORDERS: granularidad = 1 pedido (entregas, pagos y puntaje)
+CREATE TABLE olap.fact_orders AS
+SELECT
+    o.order_id,
+    o.order_purchase_timestamp::date AS order_date,
+    o.customer_id,
+    o.order_status,
+    p.payment_total,
+    p.payment_type,
+    p.installments,
+    r.review_score,
+    (o.order_delivered_customer_date::date - o.order_purchase_timestamp::date) AS delivery_days,
+    (o.order_delivered_customer_date > o.order_estimated_delivery_date)       AS is_late
+FROM oltp.orders o
+LEFT JOIN (
+    SELECT order_id,
+           SUM(payment_value)          AS payment_total,
+           MAX(payment_type)           AS payment_type,
+           MAX(payment_installments)   AS installments
+    FROM oltp.payments
+    GROUP BY order_id
+) p ON o.order_id = p.order_id
+LEFT JOIN (
+    SELECT order_id, ROUND(AVG(review_score), 2) AS review_score
+    FROM oltp.reviews
+    GROUP BY order_id
+) r ON o.order_id = r.order_id
+WHERE o.order_purchase_timestamp IS NOT NULL;
+
+-- 7. CLAVES (despues del CTAS, para que el ERD de pgAdmin muestre las relaciones)
+ALTER TABLE olap.dim_date     ADD PRIMARY KEY (date_key);
+ALTER TABLE olap.dim_customer ADD PRIMARY KEY (customer_id);
+ALTER TABLE olap.dim_product  ADD PRIMARY KEY (product_id);
+ALTER TABLE olap.dim_seller   ADD PRIMARY KEY (seller_id);
+ALTER TABLE olap.fact_order_items ADD PRIMARY KEY (order_id, order_item_id);
+ALTER TABLE olap.fact_orders      ADD PRIMARY KEY (order_id);
+
+ALTER TABLE olap.fact_order_items
+    ADD FOREIGN KEY (order_date)  REFERENCES olap.dim_date(date_key),
+    ADD FOREIGN KEY (customer_id) REFERENCES olap.dim_customer(customer_id),
+    ADD FOREIGN KEY (product_id)  REFERENCES olap.dim_product(product_id),
+    ADD FOREIGN KEY (seller_id)   REFERENCES olap.dim_seller(seller_id);
+
+ALTER TABLE olap.fact_orders
+    ADD FOREIGN KEY (order_date)  REFERENCES olap.dim_date(date_key),
+    ADD FOREIGN KEY (customer_id) REFERENCES olap.dim_customer(customer_id);

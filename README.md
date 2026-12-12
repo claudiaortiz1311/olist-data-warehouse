@@ -218,6 +218,27 @@ If an error occurs, the transaction is rolled back.
 
 The loader is designed for the initial import into empty tables. It does not perform incremental updates or overwrite existing records.
 
+### 9. Build the OLAP dimensional model
+
+Run the OLAP script after the OLTP data has been loaded:
+
+```bash
+docker exec -i olist_postgres psql -U olist_user -d olist_dw -v ON_ERROR_STOP=1 < database/olap/01_create_olap.sql
+```
+
+The script creates the `olap` schema with a star schema (two fact tables sharing dimensions):
+
+| Table | Grain | Description |
+| --- | --- | --- |
+| `olap.fact_order_items` | One product within an order | Sales metrics: price, freight and total |
+| `olap.fact_orders` | One order | Payments, review score, delivery days and late delivery flag |
+| `olap.dim_date` | One day with purchases | Year, quarter, month and weekday |
+| `olap.dim_customer` | One customer per order | City, state and synthetic sex and birth date |
+| `olap.dim_product` | One product | Category (translated), weight and volume |
+| `olap.dim_seller` | One seller | City and state |
+
+Payments and reviews are kept in `fact_orders` because they are recorded per order; joining them with order items would duplicate values.
+
 ## Current Project Status
 
 - [x] Repository and project structure created.
@@ -228,7 +249,7 @@ The loader is designed for the initial import into empty tables. It does not per
 - [x] Python CSV loading script implemented.
 - [x] Initial OLTP data loading completed.
 - [ ] OLTP data integrity validation.
-- [ ] OLAP dimensional model implementation.
+- [x] OLAP dimensional model implementation.
 - [ ] ETL development.
 - [ ] Metabase dashboards.
 - [ ] AWS deployment.
