@@ -13,14 +13,15 @@ from dotenv import load_dotenv
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DATA_DIR = PROJECT_ROOT / "datasets" / "raw"
+OLTP_SCHEMA_SQL = PROJECT_ROOT / "database" / "oltp" / "01_create_oltp.sql"
 
 load_dotenv(PROJECT_ROOT / ".env")
 
 DB_CONFIG = {
-    "host": "localhost",
-    "port": 5433,
-    "dbname": "olist_dw",
-    "user": "olist_user",
+    "host": os.getenv("POSTGRES_HOST", "localhost"),
+    "port": int(os.getenv("POSTGRES_PORT", "5433")),
+    "dbname": os.getenv("POSTGRES_DB", "olist_dw"),
+    "user": os.getenv("POSTGRES_USER", "olist_user"),
     "password": os.getenv("POSTGRES_PASSWORD"),
 }
 
@@ -192,7 +193,10 @@ def main():
 
                 print("Connection successful.")
 
-                print("\nChecking target tables...")
+                print("\nEnsuring OLTP schema and tables exist...")
+                cursor.execute(OLTP_SCHEMA_SQL.read_text(encoding="utf-8"))
+
+                print("Checking target tables...")
                 validate_empty_tables(cursor)
 
                 print("All target tables are empty.")

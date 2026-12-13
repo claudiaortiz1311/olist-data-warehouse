@@ -142,7 +142,7 @@ datasets/raw/
 
 The directory should contain the files listed in the Dataset section.
 
-### 4. Start PostgreSQL and pgAdmin
+### 4. Start PostgreSQL, pgAdmin, and Metabase
 
 Start the Docker services:
 
@@ -156,6 +156,7 @@ The services will be available at:
 | ---------- | ----------------------- |
 | PostgreSQL | `localhost:5433`        |
 | pgAdmin    | `http://localhost:5050` |
+| Metabase   | `http://localhost:4000` |
 
 ### 5. Configure the PostgreSQL server in pgAdmin
 
@@ -218,26 +219,48 @@ If an error occurs, the transaction is rolled back.
 
 The loader is designed for the initial import into empty tables. It does not perform incremental updates or overwrite existing records.
 
-### 9. Build the OLAP dimensional model
+### 9. Build and validate the OLAP dimensional model
 
-Run the OLAP script after the OLTP data has been loaded:
+Run the automated OLAP builder and data integrity validator after the OLTP data has been loaded:
 
 ```bash
-docker exec -i olist_postgres psql -U olist_user -d olist_dw -v ON_ERROR_STOP=1 < database/olap/01_create_olap.sql
+python scripts/build_olap.py
 ```
 
-The script creates the `olap` schema with a star schema (two fact tables sharing dimensions):
+Or run the SQL scripts directly inside the container:
+
+```bash
+docker exec olist_postgres psql -U olist_user -d olist_dw -v ON_ERROR_STOP=1 -f /database/olap/01_create_olap.sql
+docker exec olist_postgres psql -U olist_user -d olist_dw -v ON_ERROR_STOP=1 -f /database/olap/02_validate_olap.sql
+```
+
+The script creates the `olap` schema with a star/constellation schema (two fact tables sharing dimensions), primary/foreign keys, and analytical indexes, and verifies zero row/amount discrepancies against `oltp`:
 
 | Table | Grain | Description |
 | --- | --- | --- |
 | `olap.fact_order_items` | One product within an order | Sales metrics: price, freight and total |
-| `olap.fact_orders` | One order | Payments, review score, delivery days and late delivery flag |
+| `olap.fact_orders` | One order | Payments (primary method by amount), review score, delivery days and date-based late delivery flag |
 | `olap.dim_date` | One day with purchases | Year, quarter, month and weekday |
-| `olap.dim_customer` | One customer per order | City, state and synthetic sex and birth date |
-| `olap.dim_product` | One product | Category (translated), weight and volume |
+| `olap.dim_customer` | One customer per order | City, state, unique person ID, and synthetic sex, birth date, age and age group |
+| `olap.dim_product` | One product | Category (translated with fallback), weight and volume |
 | `olap.dim_seller` | One seller | City and state |
 
 Payments and reviews are kept in `fact_orders` because they are recorded per order; joining them with order items would duplicate values.
+
+### 10. Provision the Metabase BI Dashboard
+
+Once `olist_metabase` is up on `http://localhost:4000`, run:
+
+```bash
+python scripts/setup_metabase.py
+```
+
+This script initializes Metabase (using `PGADMIN_DEFAULT_EMAIL` and `PGADMIN_PASSWORD` from `.env`), connects the `Olist DW` database scoped to the `olap` schema, creates 16 validated analytical questions, and builds the 4-tab interactive dashboard (**KPIs**, **Tendencias**, **Ranking**, **Segmentación**) with global filters (**Año**, **Estado (UF)**, **Categoría**). All SQL queries are also documented in `database/olap/03_dashboard_queries.sql`.
+
+## Documentation
+
+- **Data Models (OLTP & OLAP ERDs):** `docs/data_model/data_models.md`
+- **Dashboard Design & KPIs:** `docs/dashboard/dashboard_design.md`
 
 ## Current Project Status
 
@@ -245,13 +268,14 @@ Payments and reviews are kept in `fact_orders` because they are recorded per ord
 - [x] Source datasets collected and documented.
 - [x] Initial data exploration and profiling completed.
 - [x] PostgreSQL OLTP schema implemented.
-- [x] Docker environment configured.
+- [x] Docker environment configured (PostgreSQL + pgAdmin + Metabase).
 - [x] Python CSV loading script implemented.
 - [x] Initial OLTP data loading completed.
-- [ ] OLTP data integrity validation.
-- [x] OLAP dimensional model implementation.
-- [ ] ETL development.
-- [ ] Metabase dashboards.
+- [x] OLTP & OLAP data integrity validation automated (`02_validate_olap.sql` & `build_olap.py`).
+- [x] OLAP dimensional model implementation & quality refinements.
+- [x] ETL & BI provisioning scripts developed (`load_oltp.py`, `build_olap.py`, `setup_metabase.py`).
+- [x] Metabase 4-tab dashboard and analytical SQL queries created.
+- [x] Data model and dashboard design documentation (`docs/`).
 - [ ] AWS deployment.
 
 ## Data Source and License
