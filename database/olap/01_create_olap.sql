@@ -22,15 +22,24 @@ WHERE order_purchase_timestamp IS NOT NULL;
 
 -- 2. DIM_CUSTOMER: una fila por customer_id (Olist crea uno por pedido).
 --    customer_unique_id identifica a la persona real: usarlo para contar clientes.
---    Edad y sexo son datos SIMULADOS agregados por el grupo.
+--    Edad y sexo son datos SIMULADOS agregados por el grupo (referencia: cierre dataset 2018).
 CREATE TABLE olap.dim_customer AS
 SELECT
     customer_id,
     customer_unique_id,
-    customer_city   AS city,
-    customer_state  AS state,
-    customer_sex    AS sex,
-    customer_birth_date AS birth_date
+    customer_city       AS city,
+    customer_state      AS state,
+    customer_sex        AS sex,
+    customer_birth_date AS birth_date,
+    EXTRACT(YEAR FROM AGE(DATE '2018-12-31', customer_birth_date))::int AS age,
+    CASE
+        WHEN customer_birth_date IS NULL THEN 'Sin dato'
+        WHEN EXTRACT(YEAR FROM AGE(DATE '2018-12-31', customer_birth_date)) < 26 THEN '18-25'
+        WHEN EXTRACT(YEAR FROM AGE(DATE '2018-12-31', customer_birth_date)) < 36 THEN '26-35'
+        WHEN EXTRACT(YEAR FROM AGE(DATE '2018-12-31', customer_birth_date)) < 46 THEN '36-45'
+        WHEN EXTRACT(YEAR FROM AGE(DATE '2018-12-31', customer_birth_date)) < 61 THEN '46-60'
+        ELSE '60+'
+    END AS age_group
 FROM oltp.customers;
 
 -- 3. DIM_PRODUCT: producto + categoria traducida (desnormalizacion)
