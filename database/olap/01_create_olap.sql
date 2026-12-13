@@ -70,6 +70,7 @@ FROM oltp.order_items oi
 JOIN oltp.orders o ON oi.order_id = o.order_id;
 
 -- 6. FACT_ORDERS: granularidad = 1 pedido (entregas, pagos y puntaje)
+--    payment_type toma el medio de pago principal (mayor monto del pedido).
 --    is_late compara fechas (::date) porque order_estimated_delivery_date viene a las 00:00:00.
 CREATE TABLE olap.fact_orders AS
 SELECT
@@ -86,9 +87,9 @@ SELECT
 FROM oltp.orders o
 LEFT JOIN (
     SELECT order_id,
-           SUM(payment_value)          AS payment_total,
-           MAX(payment_type)           AS payment_type,
-           MAX(payment_installments)   AS installments
+           SUM(payment_value)        AS payment_total,
+           (ARRAY_AGG(payment_type ORDER BY payment_value DESC, payment_sequential ASC))[1] AS payment_type,
+           MAX(payment_installments) AS installments
     FROM oltp.payments
     GROUP BY order_id
 ) p ON o.order_id = p.order_id
