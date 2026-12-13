@@ -4,17 +4,17 @@ services:
     container_name: olist_postgres
     restart: unless-stopped
     environment:
-      POSTGRES_DB: olist_dw
-      POSTGRES_USER: olist_user
+      POSTGRES_DB: ${POSTGRES_DB:-olist_dw}
+      POSTGRES_USER: ${POSTGRES_USER:-olist_user}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
     ports:
-      - "5433:5432"
+      - "${POSTGRES_PORT:-5433}:5432"
     volumes:
       - olist_postgres_data:/var/lib/postgresql/data
       - ./database:/database
       - ./datasets/raw:/datasets/raw:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U olist_user -d olist_dw"]
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-olist_user} -d ${POSTGRES_DB:-olist_dw}"]
       interval: 5s
       timeout: 5s
       retries: 5
@@ -27,9 +27,23 @@ services:
       PGADMIN_DEFAULT_EMAIL: ${PGADMIN_DEFAULT_EMAIL}
       PGADMIN_DEFAULT_PASSWORD: ${PGADMIN_PASSWORD}
     ports:
-      - "5050:80"
+      - "${PGADMIN_PORT:-5050}:80"
     volumes:
       - pgadmin_data:/var/lib/pgadmin
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  metabase:
+    image: metabase/metabase:v0.64.9.3
+    container_name: olist_metabase
+    restart: unless-stopped
+    environment:
+      MB_DB_FILE: /metabase-data/metabase.db
+    ports:
+      - "${METABASE_PORT:-4000}:3000"
+    volumes:
+      - metabase_data:/metabase-data
     depends_on:
       postgres:
         condition: service_healthy
@@ -37,3 +51,4 @@ services:
 volumes:
   olist_postgres_data:
   pgadmin_data:
+  metabase_data:
