@@ -70,6 +70,7 @@ FROM oltp.order_items oi
 JOIN oltp.orders o ON oi.order_id = o.order_id;
 
 -- 6. FACT_ORDERS: granularidad = 1 pedido (entregas, pagos y puntaje)
+--    is_late compara fechas (::date) porque order_estimated_delivery_date viene a las 00:00:00.
 CREATE TABLE olap.fact_orders AS
 SELECT
     o.order_id,
@@ -81,7 +82,7 @@ SELECT
     p.installments,
     r.review_score,
     (o.order_delivered_customer_date::date - o.order_purchase_timestamp::date) AS delivery_days,
-    (o.order_delivered_customer_date > o.order_estimated_delivery_date)       AS is_late
+    (o.order_delivered_customer_date::date > o.order_estimated_delivery_date::date) AS is_late
 FROM oltp.orders o
 LEFT JOIN (
     SELECT order_id,
