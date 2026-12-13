@@ -22,31 +22,75 @@ WHERE order_purchase_timestamp IS NOT NULL;
 
 -- 2. DIM_CUSTOMER: una fila por customer_id (Olist crea uno por pedido).
 --    customer_unique_id identifica a la persona real: usarlo para contar clientes.
---    Edad y sexo son datos SIMULADOS agregados por el grupo (referencia: cierre dataset 2018).
+--    Incluye nombre completo del estado, coordenadas promedio por codigo postal (para mapas)
+--    y atributos demograficos SIMULADOS agregados por el grupo (referencia: cierre dataset 2018).
 CREATE TABLE olap.dim_customer AS
+WITH geo_zip AS (
+    SELECT
+        geolocation_zip_code_prefix AS zip_prefix,
+        ROUND(AVG(geolocation_lat), 6) AS lat,
+        ROUND(AVG(geolocation_lng), 6) AS lng
+    FROM oltp.geolocation
+    GROUP BY geolocation_zip_code_prefix
+)
 SELECT
-    customer_id,
-    customer_unique_id,
-    customer_city       AS city,
-    customer_state      AS state,
-    customer_sex        AS sex,
-    customer_birth_date AS birth_date,
-    EXTRACT(YEAR FROM AGE(DATE '2018-12-31', customer_birth_date))::int AS age,
+    c.customer_id,
+    c.customer_unique_id,
+    INITCAP(c.customer_city) AS city,
+    c.customer_state         AS state,
+    CASE c.customer_state
+        WHEN 'AC' THEN 'AC - Acre'
+        WHEN 'AL' THEN 'AL - Alagoas'
+        WHEN 'AM' THEN 'AM - Amazonas'
+        WHEN 'AP' THEN 'AP - Amapá'
+        WHEN 'BA' THEN 'BA - Bahia'
+        WHEN 'CE' THEN 'CE - Ceará'
+        WHEN 'DF' THEN 'DF - Distrito Federal'
+        WHEN 'ES' THEN 'ES - Espírito Santo'
+        WHEN 'GO' THEN 'GO - Goiás'
+        WHEN 'MA' THEN 'MA - Maranhão'
+        WHEN 'MG' THEN 'MG - Minas Gerais'
+        WHEN 'MS' THEN 'MS - Mato Grosso do Sul'
+        WHEN 'MT' THEN 'MT - Mato Grosso'
+        WHEN 'PA' THEN 'PA - Pará'
+        WHEN 'PB' THEN 'PB - Paraíba'
+        WHEN 'PE' THEN 'PE - Pernambuco'
+        WHEN 'PI' THEN 'PI - Piauí'
+        WHEN 'PR' THEN 'PR - Paraná'
+        WHEN 'RJ' THEN 'RJ - Rio de Janeiro'
+        WHEN 'RN' THEN 'RN - Rio Grande do Norte'
+        WHEN 'RO' THEN 'RO - Rondônia'
+        WHEN 'RR' THEN 'RR - Roraima'
+        WHEN 'RS' THEN 'RS - Rio Grande do Sul'
+        WHEN 'SC' THEN 'SC - Santa Catarina'
+        WHEN 'SE' THEN 'SE - Sergipe'
+        WHEN 'SP' THEN 'SP - São Paulo'
+        WHEN 'TO' THEN 'TO - Tocantins'
+        ELSE c.customer_state
+    END                      AS state_name,
+    g.lat,
+    g.lng,
+    c.customer_sex           AS sex,
+    c.customer_birth_date    AS birth_date,
+    EXTRACT(YEAR FROM AGE(DATE '2018-12-31', c.customer_birth_date))::int AS age,
     CASE
-        WHEN customer_birth_date IS NULL THEN 'Sin dato'
-        WHEN EXTRACT(YEAR FROM AGE(DATE '2018-12-31', customer_birth_date)) < 26 THEN '18-25'
-        WHEN EXTRACT(YEAR FROM AGE(DATE '2018-12-31', customer_birth_date)) < 36 THEN '26-35'
-        WHEN EXTRACT(YEAR FROM AGE(DATE '2018-12-31', customer_birth_date)) < 46 THEN '36-45'
-        WHEN EXTRACT(YEAR FROM AGE(DATE '2018-12-31', customer_birth_date)) < 61 THEN '46-60'
+        WHEN c.customer_birth_date IS NULL THEN 'Sin dato'
+        WHEN EXTRACT(YEAR FROM AGE(DATE '2018-12-31', c.customer_birth_date)) < 26 THEN '18-25'
+        WHEN EXTRACT(YEAR FROM AGE(DATE '2018-12-31', c.customer_birth_date)) < 36 THEN '26-35'
+        WHEN EXTRACT(YEAR FROM AGE(DATE '2018-12-31', c.customer_birth_date)) < 46 THEN '36-45'
+        WHEN EXTRACT(YEAR FROM AGE(DATE '2018-12-31', c.customer_birth_date)) < 61 THEN '46-60'
         ELSE '60+'
-    END AS age_group
-FROM oltp.customers;
+    END                      AS age_group
+FROM oltp.customers c
+LEFT JOIN geo_zip g
+    ON c.customer_zip_code_prefix = g.zip_prefix;
 
--- 3. DIM_PRODUCT: producto + categoria traducida (desnormalizacion)
+-- 3. DIM_PRODUCT: producto + categoria traducida y etiqueta legible sin guiones bajos
 CREATE TABLE olap.dim_product AS
 SELECT
     p.product_id,
     COALESCE(t.product_category_name_english, p.product_category_name, 'sin_categoria') AS category,
+    INITCAP(REPLACE(COALESCE(t.product_category_name_english, p.product_category_name, 'sin_categoria'), '_', ' ')) AS category_name,
     p.product_weight_g AS weight_g,
     (p.product_length_cm * p.product_height_cm * p.product_width_cm) AS volume_cm3
 FROM oltp.products p
