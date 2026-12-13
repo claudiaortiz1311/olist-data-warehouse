@@ -109,7 +109,7 @@ LEFT JOIN (
 ) r ON o.order_id = r.order_id
 WHERE o.order_purchase_timestamp IS NOT NULL;
 
--- 7. CLAVES (despues del CTAS, para que el ERD de pgAdmin muestre las relaciones)
+-- 7. CLAVES E INDICES (despues del CTAS, para que el ERD de pgAdmin muestre las relaciones y BI consulte rapido)
 ALTER TABLE olap.dim_date     ADD PRIMARY KEY (date_key);
 ALTER TABLE olap.dim_customer ADD PRIMARY KEY (customer_id);
 ALTER TABLE olap.dim_product  ADD PRIMARY KEY (product_id);
@@ -126,3 +126,12 @@ ALTER TABLE olap.fact_order_items
 ALTER TABLE olap.fact_orders
     ADD FOREIGN KEY (order_date)  REFERENCES olap.dim_date(date_key),
     ADD FOREIGN KEY (customer_id) REFERENCES olap.dim_customer(customer_id);
+
+CREATE INDEX idx_foi_order_date ON olap.fact_order_items(order_date);
+CREATE INDEX idx_foi_customer   ON olap.fact_order_items(customer_id);
+CREATE INDEX idx_foi_product    ON olap.fact_order_items(product_id);
+CREATE INDEX idx_foi_seller     ON olap.fact_order_items(seller_id);
+CREATE INDEX idx_foi_status     ON olap.fact_order_items(order_status);
+CREATE INDEX idx_fo_order_date  ON olap.fact_orders(order_date);
+CREATE INDEX idx_fo_customer    ON olap.fact_orders(customer_id);
+CREATE INDEX idx_fo_status      ON olap.fact_orders(order_status);
