@@ -166,6 +166,9 @@ erDiagram
         varchar customer_unique_id
         varchar city
         varchar state
+        varchar state_name "Ej: SP - Sao Paulo"
+        numeric lat "Promedio por codigo postal"
+        numeric lng "Promedio por codigo postal"
         varchar sex
         date birth_date
         int age
@@ -175,6 +178,7 @@ erDiagram
     dim_product {
         varchar product_id PK
         varchar category "Traducida al ingles + fallback"
+        varchar category_name "Etiqueta legible sin guiones bajos"
         numeric weight_g
         numeric volume_cm3
     }

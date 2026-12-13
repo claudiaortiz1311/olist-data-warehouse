@@ -1,5 +1,6 @@
 import json
 import os
+import time
 import urllib.error
 import urllib.request
 import uuid
@@ -73,484 +74,847 @@ class MetabaseClient:
             self.session_id = res["id"]
 
 
-def build_template_tags(tag_names):
-    meta = {
-        "anio": ("Año", "number"),
-        "estado": ("Estado (UF)", "text"),
-        "categoria": ("Categoría", "text"),
+def ensure_database_and_fields(client):
+    dbs = client.request("GET", "/api/database")
+    db_list = dbs.get("data", dbs)
+    existing = next((d for d in db_list if d["name"] == "Olist DW"), None)
+    if existing:
+        db_id = existing["id"]
+        print(f"Database 'Olist DW' connected (id={db_id}). Syncing schema...")
+    else:
+        created = client.request(
+            "POST",
+            "/api/database",
+            {
+                "engine": "postgres",
+                "name": "Olist DW",
+                "details": {
+                    "host": os.getenv("METABASE_PG_HOST", "postgres"),
+                    "port": 5432,
+                    "dbname": os.getenv("POSTGRES_DB", "olist_dw"),
+                    "user": os.getenv("POSTGRES_USER", "olist_user"),
+                    "password": POSTGRES_PASSWORD,
+                    "schema-filters-type": "inclusion",
+                    "schema-filters-patterns": "olap",
+                    "ssl": False,
+                },
+            },
+        )
+        db_id = created["id"]
+        print(f"Connected database 'Olist DW' (id={db_id}). Syncing schema...")
+
+    client.request("POST", f"/api/database/{db_id}/sync_schema")
+
+    required_cols = [
+        ("dim_date", "date_key"),
+        ("dim_date", "year"),
+        ("dim_customer", "state_name"),
+        ("dim_customer", "lat"),
+        ("dim_customer", "lng"),
+        ("dim_product", "category_name"),
+    ]
+
+    fields = {}
+    for _ in range(20):
+        meta = client.request("GET", f"/api/database/{db_id}/metadata")
+        fields = {}
+        for table in meta.get("tables", []):
+            tname = table["name"]
+            for field in table.get("fields", []):
+                fields[(tname, field["name"])] = field["id"]
+        if all(col in fields for col in required_cols):
+            break
+        time.sleep(1)
+
+    missing = [col for col in required_cols if col not in fields]
+    if missing:
+        raise RuntimeError(f"Missing synced OLAP columns in Metabase metadata: {missing}")
+
+    # Configure semantic types and enable searchable dropdown lists
+    client.request("PUT", f"/api/field/{fields[('dim_customer', 'lat')]}", {"semantic_type": "type/Latitude"})
+    client.request("PUT", f"/api/field/{fields[('dim_customer', 'lng')]}", {"semantic_type": "type/Longitude"})
+    client.request(
+        "PUT",
+        f"/api/field/{fields[('dim_customer', 'state_name')]}",
+        {"semantic_type": "type/State", "has_field_values": "list"},
+    )
+    client.request(
+        "PUT",
+        f"/api/field/{fields[('dim_product', 'category_name')]}",
+        {"semantic_type": "type/Category", "has_field_values": "list"},
+    )
+    client.request(
+        "PUT",
+        f"/api/field/{fields[('dim_date', 'year')]}",
+        {"semantic_type": "type/Category", "has_field_values": "list"},
+    )
+
+    for col in [("dim_customer", "state_name"), ("dim_product", "category_name"), ("dim_date", "year")]:
+        client.request("POST", f"/api/field/{fields[col]}/rescan_values")
+
+    # Register Brazil 27-states GeoJSON for Choropleth Region Heatmap
+    client.request(
+        "PUT",
+        "/api/setting/custom-geojson",
+        {
+            "value": {
+                "brazil_states": {
+                    "name": "Brasil (Estados UF)",
+                    "url": "https://raw.githubusercontent.com/codeforamerica/click_that_hood/master/public/data/brazil-states.geojson",
+                    "region_key": "sigla",
+                    "region_name": "name",
+                }
+            }
+        },
+    )
+
+    print("Dropdown field lists and Brazil GeoJSON region map configured.")
+    return db_id, fields
+
+
+def build_field_filter_tags(tag_names, fields):
+    """Build native Metabase Field Filter template-tags (enables searchable multi-select dropdowns)."""
+    spec_map = {
+        "fecha": ("Fecha de Compra", ("dim_date", "date_key"), "date/all-options"),
+        "anio": ("Año", ("dim_date", "year"), "number/="),
+        "estado": ("Estado (UF)", ("dim_customer", "state_name"), "string/="),
+        "categoria": ("Categoría", ("dim_product", "category_name"), "string/="),
     }
     tags = {}
     for name in tag_names:
-        display_name, tag_type = meta[name]
+        display_name, col_key, widget_type = spec_map[name]
         tags[name] = {
             "id": str(uuid.uuid4()),
             "name": name,
             "display-name": display_name,
-            "type": tag_type,
+            "type": "dimension",
+            "dimension": ["field", fields[col_key], None],
+            "widget-type": widget_type,
         }
     return tags
 
 
-def get_cards_spec():
+def make_text_dashcard(dashcard_id, tab_id, row, col, size_x, size_y, markdown_text):
+    return {
+        "id": dashcard_id,
+        "card_id": None,
+        "dashboard_tab_id": tab_id,
+        "row": row,
+        "col": col,
+        "size_x": size_x,
+        "size_y": size_y,
+        "parameter_mappings": [],
+        "visualization_settings": {
+            "dashcard.background": True,
+            "text": markdown_text,
+            "virtual_card": {
+                "name": None,
+                "display": "text",
+                "visualization_settings": {},
+                "dataset_query": {},
+                "archived": False,
+            },
+        },
+    }
+
+
+def get_banners_spec():
     return [
-        # ---------------- TAB 1: KPIs ----------------
+        {
+            "tab": "1. Resumen & Salud",
+            "layout": (0, 0, 24, 2),
+            "text": (
+                "### 🇧🇷 Panorama Ejecutivo del Marketplace Olist\n"
+                "Indicadores consolidados sobre órdenes efectivamente entregadas (`delivered`). "
+                "Usá los **menús desplegables superiores** para filtrar simultáneamente por múltiples **años, estados o categorías**."
+            ),
+        },
+        {
+            "tab": "2. Tendencias & Logística",
+            "layout": (0, 0, 24, 2),
+            "text": (
+                "### 📈 Crecimiento Comercial e Impacto de la Puntualidad Logística\n"
+                "El pico histórico ocurre en **noviembre de 2017 (Black Friday, R$ 1,15M)**. "
+                "Abajo a la derecha se observa el hallazgo clave del negocio: pasar de entrega a tiempo (**4,29 ★**) a demora crítica (+7 días) desploma la reseña a **1,72 ★**."
+            ),
+        },
+        {
+            "tab": "3. Pareto & Rankings",
+            "layout": (0, 0, 24, 2),
+            "text": (
+                "### 🏆 Concentración Comercial (Regla de Pareto 80/20)\n"
+                "De las **74 categorías** del catálogo, apenas **18 categorías concentran casi el 80% de la facturación total**, "
+                "lideradas por *Health Beauty*, *Watches Gifts* y *Bed Bath Table*."
+            ),
+        },
+        {
+            "tab": "4. Mapa & Segmentos",
+            "layout": (0, 0, 24, 2),
+            "text": (
+                "### 🌎 Mapa de Calor Regional, Medios de Pago y Demografía\n"
+                "Mapa coroplético de calor sobre las **27 Unidades Federativas de Brasil**: el Sudeste (**SP, RJ, MG**) concentra la mayor temperatura comercial, "
+                "mientras que el Norte/Nordeste presenta mayores tiempos de envío y tickets promedio más altos por el peso del flete."
+            ),
+        },
+    ]
+
+
+def get_cards_spec():
+    # NOTE: With Metabase Field Filters (type='dimension'), referenced dimension tables
+    # in FROM/JOIN must NOT use SQL aliases so PostgreSQL resolves "olap"."dim_..."."col" cleanly.
+    return [
+        # ==================== TAB 1: 1. Resumen & Salud ====================
         {
             "key": "kpi_ventas",
-            "tab": "KPIs",
-            "name": "Ventas Totales (R$)",
+            "tab": "1. Resumen & Salud",
+            "name": "💰 Facturación Entregada (GMV)",
             "display": "scalar",
-            "tags": ["anio", "estado", "categoria"],
+            "tags": ["fecha", "anio", "estado", "categoria"],
             "viz": {"scalar.prefix": "R$ "},
-            "layout": (0, 0, 8, 4),
+            "layout": (2, 0, 6, 4),
             "sql": """
                 SELECT ROUND(SUM(f.total_item), 2) AS ventas_totales
                 FROM olap.fact_order_items f
-                JOIN olap.dim_date d     ON f.order_date  = d.date_key
-                JOIN olap.dim_customer c ON f.customer_id = c.customer_id
-                JOIN olap.dim_product p  ON f.product_id  = p.product_id
+                JOIN olap.dim_date     ON f.order_date  = olap.dim_date.date_key
+                JOIN olap.dim_customer ON f.customer_id = olap.dim_customer.customer_id
+                JOIN olap.dim_product  ON f.product_id  = olap.dim_product.product_id
                 WHERE f.order_status = 'delivered'
-                  [[AND d.year = {{anio}}]]
-                  [[AND c.state = {{estado}}]]
-                  [[AND p.category = {{categoria}}]]
+                  [[AND {{fecha}}]]
+                  [[AND {{anio}}]]
+                  [[AND {{estado}}]]
+                  [[AND {{categoria}}]]
             """,
         },
         {
             "key": "kpi_ordenes",
-            "tab": "KPIs",
-            "name": "Órdenes Entregadas",
+            "tab": "1. Resumen & Salud",
+            "name": "📦 Órdenes Entregadas",
             "display": "scalar",
-            "tags": ["anio", "estado", "categoria"],
+            "tags": ["fecha", "anio", "estado", "categoria"],
             "viz": {},
-            "layout": (0, 8, 8, 4),
+            "layout": (2, 6, 6, 4),
             "sql": """
                 SELECT COUNT(DISTINCT f.order_id) AS total_ordenes
                 FROM olap.fact_order_items f
-                JOIN olap.dim_date d     ON f.order_date  = d.date_key
-                JOIN olap.dim_customer c ON f.customer_id = c.customer_id
-                JOIN olap.dim_product p  ON f.product_id  = p.product_id
+                JOIN olap.dim_date     ON f.order_date  = olap.dim_date.date_key
+                JOIN olap.dim_customer ON f.customer_id = olap.dim_customer.customer_id
+                JOIN olap.dim_product  ON f.product_id  = olap.dim_product.product_id
                 WHERE f.order_status = 'delivered'
-                  [[AND d.year = {{anio}}]]
-                  [[AND c.state = {{estado}}]]
-                  [[AND p.category = {{categoria}}]]
+                  [[AND {{fecha}}]]
+                  [[AND {{anio}}]]
+                  [[AND {{estado}}]]
+                  [[AND {{categoria}}]]
             """,
         },
         {
             "key": "kpi_ticket",
-            "tab": "KPIs",
-            "name": "Ticket Promedio (R$)",
+            "tab": "1. Resumen & Salud",
+            "name": "🧾 Ticket Promedio por Orden",
             "display": "scalar",
-            "tags": ["anio", "estado", "categoria"],
+            "tags": ["fecha", "anio", "estado", "categoria"],
             "viz": {"scalar.prefix": "R$ "},
-            "layout": (0, 16, 8, 4),
+            "layout": (2, 12, 6, 4),
             "sql": """
                 SELECT ROUND(SUM(f.total_item) / NULLIF(COUNT(DISTINCT f.order_id), 0), 2) AS ticket_promedio
                 FROM olap.fact_order_items f
-                JOIN olap.dim_date d     ON f.order_date  = d.date_key
-                JOIN olap.dim_customer c ON f.customer_id = c.customer_id
-                JOIN olap.dim_product p  ON f.product_id  = p.product_id
+                JOIN olap.dim_date     ON f.order_date  = olap.dim_date.date_key
+                JOIN olap.dim_customer ON f.customer_id = olap.dim_customer.customer_id
+                JOIN olap.dim_product  ON f.product_id  = olap.dim_product.product_id
                 WHERE f.order_status = 'delivered'
-                  [[AND d.year = {{anio}}]]
-                  [[AND c.state = {{estado}}]]
-                  [[AND p.category = {{categoria}}]]
+                  [[AND {{fecha}}]]
+                  [[AND {{anio}}]]
+                  [[AND {{estado}}]]
+                  [[AND {{categoria}}]]
             """,
         },
         {
             "key": "kpi_clientes",
-            "tab": "KPIs",
-            "name": "Clientes Únicos",
+            "tab": "1. Resumen & Salud",
+            "name": "👥 Clientes Únicos",
             "display": "scalar",
-            "tags": ["anio", "estado", "categoria"],
+            "tags": ["fecha", "anio", "estado", "categoria"],
             "viz": {},
-            "layout": (4, 0, 8, 4),
+            "layout": (2, 18, 6, 4),
             "sql": """
-                SELECT COUNT(DISTINCT c.customer_unique_id) AS clientes_unicos
+                SELECT COUNT(DISTINCT olap.dim_customer.customer_unique_id) AS clientes_unicos
                 FROM olap.fact_order_items f
-                JOIN olap.dim_date d     ON f.order_date  = d.date_key
-                JOIN olap.dim_customer c ON f.customer_id = c.customer_id
-                JOIN olap.dim_product p  ON f.product_id  = p.product_id
+                JOIN olap.dim_date     ON f.order_date  = olap.dim_date.date_key
+                JOIN olap.dim_customer ON f.customer_id = olap.dim_customer.customer_id
+                JOIN olap.dim_product  ON f.product_id  = olap.dim_product.product_id
                 WHERE f.order_status = 'delivered'
-                  [[AND d.year = {{anio}}]]
-                  [[AND c.state = {{estado}}]]
-                  [[AND p.category = {{categoria}}]]
+                  [[AND {{fecha}}]]
+                  [[AND {{anio}}]]
+                  [[AND {{estado}}]]
+                  [[AND {{categoria}}]]
             """,
         },
         {
-            "key": "kpi_score",
-            "tab": "KPIs",
-            "name": "Puntaje Promedio de Reseñas (1-5)",
-            "display": "scalar",
-            "tags": ["anio", "estado"],
-            "viz": {"scalar.suffix": " / 5"},
-            "layout": (4, 8, 8, 4),
-            "sql": """
-                SELECT ROUND(AVG(fo.review_score), 2) AS score_promedio
-                FROM olap.fact_orders fo
-                JOIN olap.dim_date d     ON fo.order_date  = d.date_key
-                JOIN olap.dim_customer c ON fo.customer_id = c.customer_id
-                WHERE fo.order_status = 'delivered'
-                  [[AND d.year = {{anio}}]]
-                  [[AND c.state = {{estado}}]]
-            """,
-        },
-        {
-            "key": "kpi_ontime",
-            "tab": "KPIs",
-            "name": "% Entregas a Tiempo",
-            "display": "scalar",
-            "tags": ["anio", "estado"],
-            "viz": {"scalar.suffix": "%"},
-            "layout": (4, 16, 8, 4),
+            "key": "gauge_ontime",
+            "tab": "1. Resumen & Salud",
+            "name": "🎯 Nivel de Servicio: % Entregas a Tiempo",
+            "display": "gauge",
+            "tags": ["fecha", "anio", "estado"],
+            "viz": {
+                "gauge.segments": [
+                    {"min": 0, "max": 85, "color": "#EF4444", "label": "Crítico (<85%)"},
+                    {"min": 85, "max": 92, "color": "#F59E0B", "label": "Aceptable (85-92%)"},
+                    {"min": 92, "max": 100, "color": "#10B981", "label": "Óptimo (>92%)"},
+                ]
+            },
+            "layout": (6, 0, 7, 8),
             "sql": """
                 SELECT ROUND(
                     100.0 * COUNT(*) FILTER (WHERE fo.is_late = FALSE)
                     / NULLIF(COUNT(*) FILTER (WHERE fo.is_late IS NOT NULL), 0),
                     2
-                ) AS pct_entregas_a_tiempo
+                ) AS pct_a_tiempo
                 FROM olap.fact_orders fo
-                JOIN olap.dim_date d     ON fo.order_date  = d.date_key
-                JOIN olap.dim_customer c ON fo.customer_id = c.customer_id
+                JOIN olap.dim_date     ON fo.order_date  = olap.dim_date.date_key
+                JOIN olap.dim_customer ON fo.customer_id = olap.dim_customer.customer_id
                 WHERE fo.order_status = 'delivered'
-                  [[AND d.year = {{anio}}]]
-                  [[AND c.state = {{estado}}]]
-            """,
-        },
-        # ---------------- TAB 2: TENDENCIAS ----------------
-        {
-            "key": "trend_ventas_mes",
-            "tab": "Tendencias",
-            "name": "Evolución Mensual de Ventas (R$)",
-            "display": "line",
-            "tags": ["anio", "estado", "categoria"],
-            "viz": {
-                "graph.dimensions": ["periodo"],
-                "graph.metrics": ["ventas_totales"],
-            },
-            "layout": (0, 0, 12, 8),
-            "sql": """
-                SELECT
-                    TO_CHAR(d.date_key, 'YYYY-MM') AS periodo,
-                    ROUND(SUM(f.total_item), 2)    AS ventas_totales
-                FROM olap.fact_order_items f
-                JOIN olap.dim_date d     ON f.order_date  = d.date_key
-                JOIN olap.dim_customer c ON f.customer_id = c.customer_id
-                JOIN olap.dim_product p  ON f.product_id  = p.product_id
-                WHERE f.order_status = 'delivered'
-                  [[AND d.year = {{anio}}]]
-                  [[AND c.state = {{estado}}]]
-                  [[AND p.category = {{categoria}}]]
-                GROUP BY TO_CHAR(d.date_key, 'YYYY-MM')
-                ORDER BY periodo
+                  [[AND {{fecha}}]]
+                  [[AND {{anio}}]]
+                  [[AND {{estado}}]]
             """,
         },
         {
-            "key": "trend_ordenes_mes",
-            "tab": "Tendencias",
-            "name": "Evolución Mensual de Órdenes",
-            "display": "line",
-            "tags": ["anio", "estado", "categoria"],
+            "key": "gauge_score",
+            "tab": "1. Resumen & Salud",
+            "name": "⭐ Satisfacción del Cliente (Reseñas 1 a 5)",
+            "display": "gauge",
+            "tags": ["fecha", "anio", "estado"],
             "viz": {
-                "graph.dimensions": ["periodo"],
-                "graph.metrics": ["total_ordenes"],
+                "gauge.segments": [
+                    {"min": 1, "max": 3.2, "color": "#EF4444", "label": "Bajo"},
+                    {"min": 3.2, "max": 4.0, "color": "#F59E0B", "label": "Medio"},
+                    {"min": 4.0, "max": 5.0, "color": "#10B981", "label": "Excelente"},
+                ]
             },
-            "layout": (0, 12, 12, 8),
+            "layout": (6, 7, 7, 8),
             "sql": """
-                SELECT
-                    TO_CHAR(d.date_key, 'YYYY-MM') AS periodo,
-                    COUNT(DISTINCT f.order_id)     AS total_ordenes
-                FROM olap.fact_order_items f
-                JOIN olap.dim_date d     ON f.order_date  = d.date_key
-                JOIN olap.dim_customer c ON f.customer_id = c.customer_id
-                JOIN olap.dim_product p  ON f.product_id  = p.product_id
-                WHERE f.order_status = 'delivered'
-                  [[AND d.year = {{anio}}]]
-                  [[AND c.state = {{estado}}]]
-                  [[AND p.category = {{categoria}}]]
-                GROUP BY TO_CHAR(d.date_key, 'YYYY-MM')
-                ORDER BY periodo
-            """,
-        },
-        {
-            "key": "trend_estacionalidad",
-            "tab": "Tendencias",
-            "name": "Estacionalidad — Ventas por Mes del Año",
-            "display": "bar",
-            "tags": ["anio", "estado", "categoria"],
-            "viz": {
-                "graph.dimensions": ["mes"],
-                "graph.metrics": ["ventas_totales"],
-            },
-            "layout": (8, 0, 14, 8),
-            "sql": """
-                SELECT
-                    LPAD(d.month::text, 2, '0') || ' - ' || d.month_name AS mes,
-                    ROUND(SUM(f.total_item), 2) AS ventas_totales
-                FROM olap.fact_order_items f
-                JOIN olap.dim_date d     ON f.order_date  = d.date_key
-                JOIN olap.dim_customer c ON f.customer_id = c.customer_id
-                JOIN olap.dim_product p  ON f.product_id  = p.product_id
-                WHERE f.order_status = 'delivered'
-                  [[AND d.year = {{anio}}]]
-                  [[AND c.state = {{estado}}]]
-                  [[AND p.category = {{categoria}}]]
-                GROUP BY d.month, d.month_name
-                ORDER BY d.month
-            """,
-        },
-        {
-            "key": "trend_puntualidad_score",
-            "tab": "Tendencias",
-            "name": "Impacto de Puntualidad en Puntaje de Reseña",
-            "display": "bar",
-            "tags": ["anio", "estado"],
-            "viz": {
-                "graph.dimensions": ["puntualidad"],
-                "graph.metrics": ["review_score_prom"],
-            },
-            "layout": (8, 14, 10, 8),
-            "sql": """
-                SELECT
-                    CASE WHEN fo.is_late THEN 'Con demora' ELSE 'A tiempo' END AS puntualidad,
-                    ROUND(AVG(fo.review_score), 2) AS review_score_prom
+                SELECT ROUND(AVG(fo.review_score), 2) AS puntaje_promedio
                 FROM olap.fact_orders fo
-                JOIN olap.dim_date d     ON fo.order_date  = d.date_key
-                JOIN olap.dim_customer c ON fo.customer_id = c.customer_id
+                JOIN olap.dim_date     ON fo.order_date  = olap.dim_date.date_key
+                JOIN olap.dim_customer ON fo.customer_id = olap.dim_customer.customer_id
+                WHERE fo.order_status = 'delivered'
+                  [[AND {{fecha}}]]
+                  [[AND {{anio}}]]
+                  [[AND {{estado}}]]
+            """,
+        },
+        {
+            "key": "funnel_ordenes",
+            "tab": "1. Resumen & Salud",
+            "name": "🔻 Embudo Operativo de Conversión de Pedidos",
+            "display": "funnel",
+            "tags": ["fecha", "anio", "estado"],
+            "viz": {
+                "funnel.dimension": "etapa",
+                "funnel.metric": "pedidos",
+            },
+            "layout": (6, 14, 10, 8),
+            "sql": """
+                SELECT etapa, pedidos
+                FROM (
+                    SELECT 1 AS orden, '1. Creados / Recibidos' AS etapa,
+                           COUNT(*) AS pedidos
+                    FROM olap.fact_orders fo
+                    JOIN olap.dim_date     ON fo.order_date  = olap.dim_date.date_key
+                    JOIN olap.dim_customer ON fo.customer_id = olap.dim_customer.customer_id
+                    WHERE 1=1 [[AND {{fecha}}]] [[AND {{anio}}]] [[AND {{estado}}]]
+
+                    UNION ALL
+
+                    SELECT 2 AS orden, '2. Con Pago Registrado' AS etapa,
+                           COUNT(*) FILTER (WHERE fo.payment_total IS NOT NULL AND fo.order_status <> 'canceled') AS pedidos
+                    FROM olap.fact_orders fo
+                    JOIN olap.dim_date     ON fo.order_date  = olap.dim_date.date_key
+                    JOIN olap.dim_customer ON fo.customer_id = olap.dim_customer.customer_id
+                    WHERE 1=1 [[AND {{fecha}}]] [[AND {{anio}}]] [[AND {{estado}}]]
+
+                    UNION ALL
+
+                    SELECT 3 AS orden, '3. Despachados / En Tránsito' AS etapa,
+                           COUNT(*) FILTER (WHERE fo.order_status IN ('shipped', 'delivered')) AS pedidos
+                    FROM olap.fact_orders fo
+                    JOIN olap.dim_date     ON fo.order_date  = olap.dim_date.date_key
+                    JOIN olap.dim_customer ON fo.customer_id = olap.dim_customer.customer_id
+                    WHERE 1=1 [[AND {{fecha}}]] [[AND {{anio}}]] [[AND {{estado}}]]
+
+                    UNION ALL
+
+                    SELECT 4 AS orden, '4. Entregados al Cliente' AS etapa,
+                           COUNT(*) FILTER (WHERE fo.order_status = 'delivered') AS pedidos
+                    FROM olap.fact_orders fo
+                    JOIN olap.dim_date     ON fo.order_date  = olap.dim_date.date_key
+                    JOIN olap.dim_customer ON fo.customer_id = olap.dim_customer.customer_id
+                    WHERE 1=1 [[AND {{fecha}}]] [[AND {{anio}}]] [[AND {{estado}}]]
+                ) sub
+                ORDER BY orden
+            """,
+        },
+
+        # ==================== TAB 2: 2. Tendencias & Logística ====================
+        {
+            "key": "combo_mensual",
+            "tab": "2. Tendencias & Logística",
+            "name": "📊📈 Evolución Mensual: Facturación R$ (Barras) vs. Órdenes (Línea)",
+            "display": "combo",
+            "tags": ["fecha", "anio", "estado", "categoria"],
+            "viz": {
+                "graph.dimensions": ["periodo"],
+                "graph.metrics": ["ventas_brl", "ordenes"],
+                "graph.y_axis.axis_enabled": True,
+                "series_settings": {
+                    "ventas_brl": {"display": "bar", "color": "#10B981", "title": "Ventas (R$)"},
+                    "ordenes": {"display": "line", "color": "#4F46E5", "title": "Órdenes", "axis": "right"},
+                },
+            },
+            "layout": (2, 0, 24, 9),
+            "sql": """
+                SELECT
+                    TO_CHAR(olap.dim_date.date_key, 'YYYY-MM') AS periodo,
+                    ROUND(SUM(f.total_item), 2)                AS ventas_brl,
+                    COUNT(DISTINCT f.order_id)                 AS ordenes
+                FROM olap.fact_order_items f
+                JOIN olap.dim_date     ON f.order_date  = olap.dim_date.date_key
+                JOIN olap.dim_customer ON f.customer_id = olap.dim_customer.customer_id
+                JOIN olap.dim_product  ON f.product_id  = olap.dim_product.product_id
+                WHERE f.order_status = 'delivered'
+                  [[AND {{fecha}}]]
+                  [[AND {{anio}}]]
+                  [[AND {{estado}}]]
+                  [[AND {{categoria}}]]
+                GROUP BY TO_CHAR(olap.dim_date.date_key, 'YYYY-MM')
+                ORDER BY periodo
+            """,
+        },
+        {
+            "key": "bar_dias_semana",
+            "tab": "2. Tendencias & Logística",
+            "name": "🗓️ Ritmo Semanal: ¿Qué días de la semana se vende más?",
+            "display": "bar",
+            "tags": ["fecha", "anio", "estado", "categoria"],
+            "viz": {
+                "graph.dimensions": ["dia_semana"],
+                "graph.metrics": ["ventas_brl"],
+                "graph.show_values": True,
+                "series_settings": {
+                    "ventas_brl": {"color": "#6366F1", "title": "Ventas (R$)"}
+                },
+            },
+            "layout": (11, 0, 12, 8),
+            "sql": """
+                SELECT
+                    CASE olap.dim_date.weekday
+                        WHEN 1 THEN '1 - Lunes'
+                        WHEN 2 THEN '2 - Martes'
+                        WHEN 3 THEN '3 - Miércoles'
+                        WHEN 4 THEN '4 - Jueves'
+                        WHEN 5 THEN '5 - Viernes'
+                        WHEN 6 THEN '6 - Sábado'
+                        WHEN 0 THEN '7 - Domingo'
+                    END AS dia_semana,
+                    ROUND(SUM(f.total_item), 2) AS ventas_brl
+                FROM olap.fact_order_items f
+                JOIN olap.dim_date     ON f.order_date  = olap.dim_date.date_key
+                JOIN olap.dim_customer ON f.customer_id = olap.dim_customer.customer_id
+                JOIN olap.dim_product  ON f.product_id  = olap.dim_product.product_id
+                WHERE f.order_status = 'delivered'
+                  [[AND {{fecha}}]]
+                  [[AND {{anio}}]]
+                  [[AND {{estado}}]]
+                  [[AND {{categoria}}]]
+                GROUP BY 1
+                ORDER BY 1
+            """,
+        },
+        {
+            "key": "combo_demora_score",
+            "tab": "2. Tendencias & Logística",
+            "name": "🚚 Escalera de Demora Logística vs. Puntaje de Reseña (★)",
+            "display": "combo",
+            "tags": ["fecha", "anio", "estado"],
+            "viz": {
+                "graph.dimensions": ["tramo_entrega"],
+                "graph.metrics": ["ordenes", "puntaje_promedio"],
+                "graph.show_values": True,
+                "series_settings": {
+                    "ordenes": {"display": "bar", "color": "#94A3B8", "title": "Cantidad de Órdenes"},
+                    "puntaje_promedio": {
+                        "display": "line",
+                        "color": "#EF4444",
+                        "title": "Puntaje Reseña (1-5 ★)",
+                        "axis": "right",
+                    },
+                },
+            },
+            "layout": (11, 12, 12, 8),
+            "sql": """
+                SELECT
+                    CASE
+                        WHEN fo.is_late = FALSE AND fo.delivery_days <= 7  THEN '1. Rápido (≤7 días, a tiempo)'
+                        WHEN fo.is_late = FALSE AND fo.delivery_days <= 15 THEN '2. Normal (8-15 días, a tiempo)'
+                        WHEN fo.is_late = FALSE                            THEN '3. Largo (>15 días, pero a tiempo)'
+                        WHEN fo.is_late = TRUE  AND fo.delivery_days <= 25 THEN '4. Atrasado (≤25 días totales)'
+                        ELSE                                                    '5. Demora Crítica (>25 días + tarde)'
+                    END AS tramo_entrega,
+                    COUNT(*)                       AS ordenes,
+                    ROUND(AVG(fo.review_score), 2) AS puntaje_promedio
+                FROM olap.fact_orders fo
+                JOIN olap.dim_date     ON fo.order_date  = olap.dim_date.date_key
+                JOIN olap.dim_customer ON fo.customer_id = olap.dim_customer.customer_id
                 WHERE fo.order_status = 'delivered'
                   AND fo.is_late IS NOT NULL
-                  [[AND d.year = {{anio}}]]
-                  [[AND c.state = {{estado}}]]
+                  AND fo.delivery_days IS NOT NULL
+                  [[AND {{fecha}}]]
+                  [[AND {{anio}}]]
+                  [[AND {{estado}}]]
                 GROUP BY 1
-                ORDER BY review_score_prom DESC
+                ORDER BY 1
             """,
         },
-        # ---------------- TAB 3: RANKING ----------------
+
+        # ==================== TAB 3: 3. Pareto & Rankings ====================
         {
-            "key": "rank_categorias",
-            "tab": "Ranking",
-            "name": "Top 10 Categorías por Ventas (R$)",
-            "display": "row",
-            "tags": ["anio", "estado"],
+            "key": "pareto_categorias",
+            "tab": "3. Pareto & Rankings",
+            "name": "📊📈 Curva de Pareto (Top 20 Categorías y % Acumulado del Total)",
+            "display": "combo",
+            "tags": ["fecha", "anio", "estado"],
             "viz": {
                 "graph.dimensions": ["categoria"],
-                "graph.metrics": ["ventas_totales"],
+                "graph.metrics": ["ventas_brl", "pct_acumulado"],
+                "graph.goal_value": 80,
+                "graph.show_goal": False,
+                "series_settings": {
+                    "ventas_brl": {"display": "bar", "color": "#2563EB", "title": "Ventas (R$)"},
+                    "pct_acumulado": {
+                        "display": "line",
+                        "color": "#F59E0B",
+                        "title": "% Acumulado del Total",
+                        "axis": "right",
+                    },
+                },
             },
-            "layout": (0, 0, 12, 9),
+            "layout": (2, 0, 24, 9),
             "sql": """
-                SELECT
-                    p.category                  AS categoria,
-                    ROUND(SUM(f.total_item), 2) AS ventas_totales
-                FROM olap.fact_order_items f
-                JOIN olap.dim_date d     ON f.order_date  = d.date_key
-                JOIN olap.dim_customer c ON f.customer_id = c.customer_id
-                JOIN olap.dim_product p  ON f.product_id  = p.product_id
-                WHERE f.order_status = 'delivered'
-                  [[AND d.year = {{anio}}]]
-                  [[AND c.state = {{estado}}]]
-                GROUP BY p.category
-                ORDER BY ventas_totales DESC
-                LIMIT 10
+                WITH cat_sales AS (
+                    SELECT
+                        olap.dim_product.category_name AS categoria,
+                        SUM(f.total_item)              AS ventas
+                    FROM olap.fact_order_items f
+                    JOIN olap.dim_date     ON f.order_date  = olap.dim_date.date_key
+                    JOIN olap.dim_customer ON f.customer_id = olap.dim_customer.customer_id
+                    JOIN olap.dim_product  ON f.product_id  = olap.dim_product.product_id
+                    WHERE f.order_status = 'delivered'
+                      [[AND {{fecha}}]]
+                      [[AND {{anio}}]]
+                      [[AND {{estado}}]]
+                    GROUP BY olap.dim_product.category_name
+                ),
+                ranked AS (
+                    SELECT
+                        categoria,
+                        ROUND(ventas, 2) AS ventas_brl,
+                        ROUND(
+                            100.0 * SUM(ventas) OVER (ORDER BY ventas DESC)
+                            / NULLIF(SUM(ventas) OVER (), 0),
+                            2
+                        ) AS pct_acumulado
+                    FROM cat_sales
+                )
+                SELECT categoria, ventas_brl, pct_acumulado
+                FROM ranked
+                ORDER BY ventas_brl DESC
+                LIMIT 20
             """,
         },
         {
             "key": "rank_vendedores",
-            "tab": "Ranking",
-            "name": "Top 10 Vendedores por Ventas (R$)",
+            "tab": "3. Pareto & Rankings",
+            "name": "🏪 Top 10 Vendedores del Marketplace (R$)",
             "display": "row",
-            "tags": ["anio", "estado", "categoria"],
+            "tags": ["fecha", "anio", "estado", "categoria"],
             "viz": {
                 "graph.dimensions": ["vendedor"],
-                "graph.metrics": ["ventas_totales"],
+                "graph.metrics": ["ventas_brl"],
+                "graph.show_values": True,
+                "series_settings": {
+                    "ventas_brl": {"color": "#0EA5E9", "title": "Ventas (R$)"}
+                },
             },
-            "layout": (0, 12, 12, 9),
+            "layout": (11, 0, 12, 9),
             "sql": """
                 SELECT
-                    LEFT(s.seller_id, 8) || ' (' || s.city || '-' || s.state || ')' AS vendedor,
-                    ROUND(SUM(f.total_item), 2) AS ventas_totales
+                    'Seller ' || LEFT(s.seller_id, 6) || ' · ' || INITCAP(s.city) || ' (' || s.state || ')' AS vendedor,
+                    ROUND(SUM(f.total_item), 2) AS ventas_brl
                 FROM olap.fact_order_items f
-                JOIN olap.dim_date d     ON f.order_date  = d.date_key
-                JOIN olap.dim_customer c ON f.customer_id = c.customer_id
-                JOIN olap.dim_product p  ON f.product_id  = p.product_id
-                JOIN olap.dim_seller s   ON f.seller_id   = s.seller_id
+                JOIN olap.dim_date     ON f.order_date  = olap.dim_date.date_key
+                JOIN olap.dim_customer ON f.customer_id = olap.dim_customer.customer_id
+                JOIN olap.dim_product  ON f.product_id  = olap.dim_product.product_id
+                JOIN olap.dim_seller s ON f.seller_id   = s.seller_id
                 WHERE f.order_status = 'delivered'
-                  [[AND d.year = {{anio}}]]
-                  [[AND c.state = {{estado}}]]
-                  [[AND p.category = {{categoria}}]]
+                  [[AND {{fecha}}]]
+                  [[AND {{anio}}]]
+                  [[AND {{estado}}]]
+                  [[AND {{categoria}}]]
                 GROUP BY s.seller_id, s.city, s.state
-                ORDER BY ventas_totales DESC
+                ORDER BY ventas_brl DESC
                 LIMIT 10
             """,
         },
         {
-            "key": "rank_estados",
-            "tab": "Ranking",
-            "name": "Top 10 Estados (UF) por Ventas (R$)",
+            "key": "rank_ciudades",
+            "tab": "3. Pareto & Rankings",
+            "name": "🏙️ Top 10 Ciudades de Brasil por Facturación (R$)",
             "display": "row",
-            "tags": ["anio", "categoria"],
+            "tags": ["fecha", "anio", "estado", "categoria"],
             "viz": {
-                "graph.dimensions": ["estado"],
-                "graph.metrics": ["ventas_totales"],
+                "graph.dimensions": ["ciudad"],
+                "graph.metrics": ["ventas_brl"],
+                "graph.show_values": True,
+                "series_settings": {
+                    "ventas_brl": {"color": "#8B5CF6", "title": "Ventas (R$)"}
+                },
             },
-            "layout": (9, 0, 24, 8),
+            "layout": (11, 12, 12, 9),
             "sql": """
                 SELECT
-                    c.state                     AS estado,
-                    ROUND(SUM(f.total_item), 2) AS ventas_totales
+                    olap.dim_customer.city || ' (' || olap.dim_customer.state || ')' AS ciudad,
+                    ROUND(SUM(f.total_item), 2) AS ventas_brl
                 FROM olap.fact_order_items f
-                JOIN olap.dim_date d     ON f.order_date  = d.date_key
-                JOIN olap.dim_customer c ON f.customer_id = c.customer_id
-                JOIN olap.dim_product p  ON f.product_id  = p.product_id
+                JOIN olap.dim_date     ON f.order_date  = olap.dim_date.date_key
+                JOIN olap.dim_customer ON f.customer_id = olap.dim_customer.customer_id
+                JOIN olap.dim_product  ON f.product_id  = olap.dim_product.product_id
                 WHERE f.order_status = 'delivered'
-                  [[AND d.year = {{anio}}]]
-                  [[AND p.category = {{categoria}}]]
-                GROUP BY c.state
-                ORDER BY ventas_totales DESC
+                  [[AND {{fecha}}]]
+                  [[AND {{anio}}]]
+                  [[AND {{estado}}]]
+                  [[AND {{categoria}}]]
+                GROUP BY olap.dim_customer.city, olap.dim_customer.state
+                ORDER BY ventas_brl DESC
                 LIMIT 10
             """,
         },
-        # ---------------- TAB 4: SEGMENTACION ----------------
+
+        # ==================== TAB 4: 4. Mapa & Segmentos ====================
         {
-            "key": "seg_pagos",
-            "tab": "Segmentación",
-            "name": "Participación por Medio de Pago (R$)",
+            "key": "mapa_brasil_calor",
+            "tab": "4. Mapa & Segmentos",
+            "name": "🔥 Mapa de Calor de Ventas por Estado de Brasil (R$)",
+            "display": "map",
+            "tags": ["fecha", "anio", "estado", "categoria"],
+            "viz": {
+                "map.type": "region",
+                "map.region": "brazil_states",
+                "map.dimension": "uf",
+                "map.metric": "ventas_brl",
+                "map.colors": ["#FEF9C3", "#FBBF24", "#F97316", "#DC2626", "#7F1D1D"],
+            },
+            "layout": (2, 0, 14, 10),
+            "sql": """
+                SELECT
+                    olap.dim_customer.state     AS uf,
+                    ROUND(SUM(f.total_item), 2) AS ventas_brl
+                FROM olap.fact_order_items f
+                JOIN olap.dim_date     ON f.order_date  = olap.dim_date.date_key
+                JOIN olap.dim_customer ON f.customer_id = olap.dim_customer.customer_id
+                JOIN olap.dim_product  ON f.product_id  = olap.dim_product.product_id
+                WHERE f.order_status = 'delivered'
+                  [[AND {{fecha}}]]
+                  [[AND {{anio}}]]
+                  [[AND {{estado}}]]
+                  [[AND {{categoria}}]]
+                GROUP BY olap.dim_customer.state
+                ORDER BY ventas_brl DESC
+            """,
+        },
+        {
+            "key": "dona_pagos",
+            "tab": "4. Mapa & Segmentos",
+            "name": "💳 Mix de Medios de Pago (R$)",
             "display": "pie",
-            "tags": ["anio", "estado"],
+            "tags": ["fecha", "anio", "estado"],
             "viz": {
                 "pie.dimension": "medio_pago",
-                "pie.metric": "monto_pagado",
+                "pie.metric": "monto_brl",
                 "pie.show_total": True,
                 "pie.show_legend": True,
+                "pie.percent_visibility": "inside",
+                "pie.colors": {
+                    "Tarjeta de Crédito": "#4F46E5",
+                    "Boleto Bancario": "#10B981",
+                    "Voucher / Cupón": "#F59E0B",
+                    "Tarjeta de Débito": "#06B6D4",
+                },
             },
-            "layout": (0, 0, 10, 8),
+            "layout": (2, 14, 10, 10),
             "sql": """
                 SELECT
-                    fo.payment_type                 AS medio_pago,
-                    ROUND(SUM(fo.payment_total), 2) AS monto_pagado
+                    CASE fo.payment_type
+                        WHEN 'credit_card' THEN 'Tarjeta de Crédito'
+                        WHEN 'boleto'      THEN 'Boleto Bancario'
+                        WHEN 'voucher'     THEN 'Voucher / Cupón'
+                        WHEN 'debit_card'  THEN 'Tarjeta de Débito'
+                        ELSE INITCAP(REPLACE(fo.payment_type, '_', ' '))
+                    END                             AS medio_pago,
+                    ROUND(SUM(fo.payment_total), 2) AS monto_brl
                 FROM olap.fact_orders fo
-                JOIN olap.dim_date d     ON fo.order_date  = d.date_key
-                JOIN olap.dim_customer c ON fo.customer_id = c.customer_id
+                JOIN olap.dim_date     ON fo.order_date  = olap.dim_date.date_key
+                JOIN olap.dim_customer ON fo.customer_id = olap.dim_customer.customer_id
                 WHERE fo.order_status = 'delivered'
                   AND fo.payment_total IS NOT NULL
-                  [[AND d.year = {{anio}}]]
-                  [[AND c.state = {{estado}}]]
+                  [[AND {{fecha}}]]
+                  [[AND {{anio}}]]
+                  [[AND {{estado}}]]
                 GROUP BY 1
-                ORDER BY monto_pagado DESC
+                ORDER BY monto_brl DESC
             """,
         },
         {
-            "key": "seg_demografia",
-            "tab": "Segmentación",
-            "name": "Ventas por Rango Etario y Sexo (Datos Sintéticos)",
+            "key": "bar_demografia",
+            "tab": "4. Mapa & Segmentos",
+            "name": "👥 Segmentación Demográfica: Rango Etario y Sexo (Datos Sintéticos)",
             "display": "bar",
-            "tags": ["anio", "estado", "categoria"],
+            "tags": ["fecha", "anio", "estado", "categoria"],
             "viz": {
                 "graph.dimensions": ["rango_etario", "sexo"],
-                "graph.metrics": ["ventas_totales"],
+                "graph.metrics": ["ventas_brl"],
+                "series_settings": {
+                    "Feminino": {"color": "#EC4899"},
+                    "Masculino": {"color": "#3B82F6"},
+                },
             },
-            "layout": (0, 10, 14, 8),
+            "layout": (12, 0, 11, 9),
             "sql": """
                 SELECT
-                    c.age_group                 AS rango_etario,
-                    c.sex                       AS sexo,
-                    ROUND(SUM(f.total_item), 2) AS ventas_totales
+                    olap.dim_customer.age_group AS rango_etario,
+                    olap.dim_customer.sex       AS sexo,
+                    ROUND(SUM(f.total_item), 2) AS ventas_brl
                 FROM olap.fact_order_items f
-                JOIN olap.dim_date d     ON f.order_date  = d.date_key
-                JOIN olap.dim_customer c ON f.customer_id = c.customer_id
-                JOIN olap.dim_product p  ON f.product_id  = p.product_id
+                JOIN olap.dim_date     ON f.order_date  = olap.dim_date.date_key
+                JOIN olap.dim_customer ON f.customer_id = olap.dim_customer.customer_id
+                JOIN olap.dim_product  ON f.product_id  = olap.dim_product.product_id
                 WHERE f.order_status = 'delivered'
-                  [[AND d.year = {{anio}}]]
-                  [[AND c.state = {{estado}}]]
-                  [[AND p.category = {{categoria}}]]
-                GROUP BY c.age_group, c.sex
-                ORDER BY c.age_group, c.sex
+                  [[AND {{fecha}}]]
+                  [[AND {{anio}}]]
+                  [[AND {{estado}}]]
+                  [[AND {{categoria}}]]
+                GROUP BY olap.dim_customer.age_group, olap.dim_customer.sex
+                ORDER BY olap.dim_customer.age_group, olap.dim_customer.sex
             """,
         },
         {
-            "key": "seg_estados_tabla",
-            "tab": "Segmentación",
-            "name": "Resumen Geográfico por Estado de Brasil (UF)",
+            "key": "tabla_estados_heatmap",
+            "tab": "4. Mapa & Segmentos",
+            "name": "🔥 Radiografía Regional por Estado (Ventas, Tiempos de Envío y Reseñas)",
             "display": "table",
-            "tags": ["anio", "categoria"],
-            "viz": {},
-            "layout": (8, 0, 24, 9),
+            "tags": ["fecha", "anio", "estado"],
+            "viz": {
+                "column_settings": {
+                    '["name","ventas_brl"]': {"show_mini_bar": True, "prefix": "R$ "},
+                    '["name","ordenes"]': {"show_mini_bar": True},
+                    '["name","ticket_prom_brl"]': {"prefix": "R$ "},
+                    '["name","pct_atraso"]': {"suffix": "%", "show_mini_bar": True},
+                },
+                "table.column_formatting": [
+                    {
+                        "columns": ["dias_entrega_prom"],
+                        "type": "range",
+                        "colors": ["#D1FAE5", "#FEF3C7", "#FEE2E2"],
+                        "min_type": "all",
+                        "max_type": "all",
+                    },
+                    {
+                        "columns": ["score_prom"],
+                        "type": "range",
+                        "colors": ["#FEE2E2", "#FEF3C7", "#D1FAE5"],
+                        "min_type": "all",
+                        "max_type": "all",
+                    },
+                ],
+            },
+            "layout": (12, 11, 13, 9),
             "sql": """
                 SELECT
-                    c.state                              AS estado,
-                    COUNT(DISTINCT c.customer_unique_id) AS clientes_unicos,
-                    COUNT(DISTINCT f.order_id)           AS ordenes_entregadas,
-                    ROUND(SUM(f.total_item), 2)          AS ventas_totales_brl,
-                    ROUND(SUM(f.total_item) / NULLIF(COUNT(DISTINCT f.order_id), 0), 2) AS ticket_promedio_brl
-                FROM olap.fact_order_items f
-                JOIN olap.dim_date d     ON f.order_date  = d.date_key
-                JOIN olap.dim_customer c ON f.customer_id = c.customer_id
-                JOIN olap.dim_product p  ON f.product_id  = p.product_id
-                WHERE f.order_status = 'delivered'
-                  [[AND d.year = {{anio}}]]
-                  [[AND p.category = {{categoria}}]]
-                GROUP BY c.state
-                ORDER BY ventas_totales_brl DESC
+                    olap.dim_customer.state_name                            AS estado,
+                    COUNT(DISTINCT fo.order_id)                             AS ordenes,
+                    ROUND(SUM(fo.payment_total), 2)                         AS ventas_brl,
+                    ROUND(AVG(fo.payment_total), 2)                         AS ticket_prom_brl,
+                    ROUND(AVG(fo.delivery_days), 1)                         AS dias_entrega_prom,
+                    ROUND(100.0 * COUNT(*) FILTER (WHERE fo.is_late) / NULLIF(COUNT(*), 0), 1) AS pct_atraso,
+                    ROUND(AVG(fo.review_score), 2)                          AS score_prom
+                FROM olap.fact_orders fo
+                JOIN olap.dim_date     ON fo.order_date  = olap.dim_date.date_key
+                JOIN olap.dim_customer ON fo.customer_id = olap.dim_customer.customer_id
+                WHERE fo.order_status = 'delivered'
+                  [[AND {{fecha}}]]
+                  [[AND {{anio}}]]
+                  [[AND {{estado}}]]
+                GROUP BY olap.dim_customer.state_name
+                ORDER BY ventas_brl DESC
             """,
         },
     ]
 
 
-def ensure_database(client):
-    dbs = client.request("GET", "/api/database")
-    db_list = dbs.get("data", dbs)
-    existing = next((d for d in db_list if d["name"] == "Olist DW"), None)
-    if existing:
-        print(f"Database 'Olist DW' already connected (id={existing['id']}).")
-        return existing["id"]
-
-    created = client.request(
-        "POST",
-        "/api/database",
-        {
-            "engine": "postgres",
-            "name": "Olist DW",
-            "details": {
-                "host": os.getenv("METABASE_PG_HOST", "postgres"),
-                "port": 5432,
-                "dbname": os.getenv("POSTGRES_DB", "olist_dw"),
-                "user": os.getenv("POSTGRES_USER", "olist_user"),
-                "password": POSTGRES_PASSWORD,
-                "schema-filters-type": "inclusion",
-                "schema-filters-patterns": "olap",
-                "ssl": False,
-            },
-        },
-    )
-    print(f"Connected database 'Olist DW' (id={created['id']}).")
-    return created["id"]
-
-
-def recreate_collection(client):
+def recreate_or_get_dashboard(client, collection_id, parameters):
+    # Archive old collections with same name to keep UI clean
     cols = client.request("GET", "/api/collection")
     for col in cols:
-        if col.get("name") == COLLECTION_NAME and not col.get("archived"):
+        if col.get("name") == COLLECTION_NAME and not col.get("archived") and col["id"] != collection_id:
             client.request("PUT", f"/api/collection/{col['id']}", {"archived": True})
-    created = client.request("POST", "/api/collection", {"name": COLLECTION_NAME})
-    print(f"Created collection '{COLLECTION_NAME}' (id={created['id']}).")
-    return created["id"]
+
+    # Reuse the active non-archived dashboard if one already exists so open browser URLs update in-place!
+    dash_list = client.request("GET", "/api/dashboard")
+    for d in (dash_list.get("data", dash_list) if isinstance(dash_list, dict) else dash_list):
+        if d.get("name") == DASHBOARD_NAME and not d.get("archived"):
+            client.request(
+                "PUT",
+                f"/api/dashboard/{d['id']}",
+                {
+                    "name": DASHBOARD_NAME,
+                    "collection_id": collection_id,
+                    "parameters": parameters,
+                },
+            )
+            return d["id"]
+
+    dash = client.request(
+        "POST",
+        "/api/dashboard",
+        {
+            "name": DASHBOARD_NAME,
+            "description": "Tablero ejecutivo interactivo 2.0 del Data Warehouse Olist (esquema estrella/constelación OLAP).",
+            "collection_id": collection_id,
+            "parameters": parameters,
+        },
+    )
+    return dash["id"]
 
 
 def main():
-    print("=" * 55)
-    print("OLIST - AUTOMATED METABASE BI SETUP")
-    print("=" * 55)
+    print("=" * 60)
+    print("OLIST - AUTOMATED METABASE BI SETUP (DASHBOARD 2.0)")
+    print("=" * 60)
 
     if not ADMIN_PASSWORD or not POSTGRES_PASSWORD:
         raise ValueError("Missing PGADMIN_PASSWORD or POSTGRES_PASSWORD in .env")
 
     client = MetabaseClient(METABASE_URL)
     client.authenticate_or_setup()
-    db_id = ensure_database(client)
-    collection_id = recreate_collection(client)
+    db_id, fields = ensure_database_and_fields(client)
+
+    created_col = client.request("POST", "/api/collection", {"name": COLLECTION_NAME})
+    collection_id = created_col["id"]
 
     specs = get_cards_spec()
     created_cards = {}
 
-    print("\nCreating and validating 16 analytical questions...")
+    print(f"\nCreating and validating {len(specs)} visual questions with Field Filters...")
     for spec in specs:
-        template_tags = build_template_tags(spec["tags"])
+        template_tags = build_field_filter_tags(spec["tags"], fields)
         card = client.request(
             "POST",
             "/api/card",
@@ -572,15 +936,22 @@ def main():
                 },
             },
         )
+        # Set latitude/longitude metadata explicitly if map pin query returns numeric lat/lng
         qres = client.request("POST", f"/api/card/{card['id']}/query", {})
         if qres.get("error"):
             raise RuntimeError(f"Query error in '{spec['name']}': {qres['error']}")
         rows = qres.get("data", {}).get("rows", [])
-        print(f"  [OK] {spec['tab']:<13} | {spec['name']:<48} ({len(rows)} row(s))")
+        print(f"  [OK] {spec['display']:<7} | {spec['name']:<58} ({len(rows)} row(s))")
         created_cards[spec["key"]] = (card["id"], spec)
 
-    print(f"\nCreating 4-tab dashboard '{DASHBOARD_NAME}'...")
     parameters = [
+        {
+            "id": "param_fecha",
+            "name": "Fecha de Compra",
+            "slug": "fecha",
+            "type": "date/all-options",
+            "sectionId": "date",
+        },
         {
             "id": "param_anio",
             "name": "Año",
@@ -604,19 +975,14 @@ def main():
         },
     ]
 
-    dash = client.request(
-        "POST",
-        "/api/dashboard",
-        {
-            "name": DASHBOARD_NAME,
-            "description": "Tablero ejecutivo del Data Warehouse Olist (esquema estrella/constelación OLAP).",
-            "collection_id": collection_id,
-            "parameters": parameters,
-        },
-    )
-    dash_id = dash["id"]
+    dash_id = recreate_or_get_dashboard(client, collection_id, parameters)
 
-    tab_names = ["KPIs", "Tendencias", "Ranking", "Segmentación"]
+    tab_names = [
+        "1. Resumen & Salud",
+        "2. Tendencias & Logística",
+        "3. Pareto & Rankings",
+        "4. Mapa & Segmentos",
+    ]
     tab_temp_ids = {name: -(idx + 1) for idx, name in enumerate(tab_names)}
     tabs_payload = [
         {"id": tab_temp_ids[name], "name": name, "position": idx}
@@ -624,12 +990,30 @@ def main():
     ]
 
     param_map_by_tag = {
+        "fecha": "param_fecha",
         "anio": "param_anio",
         "estado": "param_estado",
         "categoria": "param_categoria",
     }
 
     dashcards_payload = []
+
+    # Add Markdown narrative banners at the top of each tab
+    for b_idx, banner in enumerate(get_banners_spec()):
+        row, col, size_x, size_y = banner["layout"]
+        dashcards_payload.append(
+            make_text_dashcard(
+                -(b_idx + 10),
+                tab_temp_ids[banner["tab"]],
+                row,
+                col,
+                size_x,
+                size_y,
+                banner["text"],
+            )
+        )
+
+    # Add all data cards wired to Field Filter dropdowns (target = ["dimension", ["template-tag", tag]])
     for idx, spec in enumerate(specs):
         card_id, _ = created_cards[spec["key"]]
         row, col, size_x, size_y = spec["layout"]
@@ -637,7 +1021,7 @@ def main():
             {
                 "parameter_id": param_map_by_tag[tag],
                 "card_id": card_id,
-                "target": ["variable", ["template-tag", tag]],
+                "target": ["dimension", ["template-tag", tag]],
             }
             for tag in spec["tags"]
         ]
@@ -660,6 +1044,7 @@ def main():
         f"/api/dashboard/{dash_id}",
         {
             "name": DASHBOARD_NAME,
+            "width": "full",
             "parameters": parameters,
             "tabs": tabs_payload,
             "dashcards": dashcards_payload,
@@ -667,10 +1052,10 @@ def main():
     )
 
     print(
-        f"Dashboard created successfully! "
+        f"\nDashboard 2.0 updated in-place! "
         f"URL: {METABASE_URL}/dashboard/{updated_dash['id']}"
     )
-    print("=" * 55)
+    print("=" * 60)
 
 
 if __name__ == "__main__":

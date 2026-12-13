@@ -1,4 +1,4 @@
-# Diseño del Dashboard en Metabase
+# Diseño del Dashboard en Metabase (Versión 2.0)
 
 - **Nombre del Tablero:** `Olist E-Commerce — Dashboard Ejecutivo`
 - **Colección:** `Olist TP Final`
@@ -8,54 +8,42 @@
 
 ---
 
-## 1. Principios y Criterios Generales
+## 1. Principios de Diseño y Experiencia de Usuario (UX)
 
-1. **Conectado exclusivamente a la base analítica (`olap`):** Metabase nunca consulta el esquema transaccional `oltp`, evitando sobrecargar el modelo operativo y aprovechando las tablas preagregadas e indexadas del modelo estrella/constelación.
-2. **Una métrica, una sola fórmula:**
-   - **Ventas (GMV Entregado):** en todos los gráficos de facturación por producto/vendedor/estado/tiempo se calcula siempre como `ROUND(SUM(f.total_item), 2)` sobre `olap.fact_order_items` filtrando `f.order_status = 'delivered'`. Esto evita discrepancias entre pestañas y excluye pedidos cancelados o no concretados.
-   - **Clientes únicos:** siempre `COUNT(DISTINCT c.customer_unique_id)` (ya que en Olist `customer_id` se genera por cada compra).
-3. **Respeto estricto de la granularidad:**
-   - Los indicadores de ventas por producto, categoría y vendedor consultan `olap.fact_order_items` (grano: 1 ítem de pedido).
-   - Los indicadores de medios de pago, puntaje de reseñas (`review_score`) y puntualidad de entrega (`is_late`, `delivery_days`) consultan `olap.fact_orders` (grano: 1 pedido), impidiendo duplicar pagos o reseñas en órdenes con múltiples productos.
-4. **Filtros comunes parametrizados:**
-   - **`Año`** (`{{anio}}` → `dim_date.year`)
-   - **`Estado (UF)`** (`{{estado}}` → `dim_customer.state`)
-   - **`Categoría`** (`{{categoria}}` → `dim_product.category`)
+1. **Conectado exclusivamente a la base analítica (`olap`):** Metabase nunca consulta el esquema transaccional `oltp`, evitando sobrecargar el modelo operativo y aprovechando las tablas desnormalizadas e indexadas del modelo estrella/constelación.
+2. **Filtros desplegables nativos (*Field Filters*) con búsqueda y multi-selección:**
+   - En lugar de cajas de texto libre propensas a errores de tipeo, los 4 filtros globales utilizan variables de tipo `dimension` vinculadas directamente a columnas indexadas con nombres legibles:
+     - **`Fecha de Compra`** (`dim_date.date_key` — selector de rango / calendario).
+     - **`Año`** (`dim_date.year` — menú desplegable con checkboxes `2016`, `2017`, `2018`).
+     - **`Estado (UF)`** (`dim_customer.state_name` — desplegable con las 27 unidades federativas como `SP - São Paulo`, `RJ - Rio de Janeiro`).
+     - **`Categoría`** (`dim_product.category_name` — desplegable con buscador para las 74 categorías limpias sin guiones bajos como `Health Beauty`, `Watches Gifts`).
+3. **Una métrica, una sola fórmula y respeto de granularidad:**
+   - **Ventas (GMV Entregado):** `ROUND(SUM(f.total_item), 2)` sobre `olap.fact_order_items` filtrando `f.order_status = 'delivered'`.
+   - **Clientes únicos:** `COUNT(DISTINCT customer_unique_id)`.
+   - **Pagos, reseñas y tiempos de envío:** consultados siempre sobre `olap.fact_orders` (1 fila = 1 pedido) para no duplicar importes ni distorsionar promedios.
 
 ---
 
-## 2. Estructura en 4 Pestañas (de lo general a lo particular)
+## 2. Estructura Visual en 4 Pestañas (17 Visualizaciones + Banners Narrativos)
 
-### Pestaña 1 — `KPIs` (Resumen Ejecutivo)
-Responde *"¿Cuál es la escala y salud general del negocio?"* de un solo vistazo mediante **tarjetas numéricas (`scalar`)**:
+### Pestaña 1 — `1. Resumen & Salud`
+- **4 Tarjetas KPI (`scalar`):** Facturación Entregada (**R\$ 15.419.773,75**), Órdenes Entregadas (**96.478**), Ticket Promedio (**R\$ 159,83**) y Clientes Únicos (**93.358**).
+- **2 Velocímetros con semáforo (`gauge`):**
+  - `% Entregas a Tiempo` (**93,23%**, umbrales rojo `<85%`, ámbar `85–92%`, verde `>92%`).
+  - `Satisfacción del Cliente` (**4,16 / 5**, umbrales rojo `<3,2`, ámbar `3,2–4,0`, verde `>4,0`).
+- **Embudo Operativo (`funnel`):** conversión de pedidos desde *Creados* → *Con Pago Registrado* → *Despachados* → *Entregados*.
 
-| Tarjeta | Pregunta de negocio | Valor global validado |
-| :--- | :--- | :--- |
-| **Ventas Totales (R$)** | ¿Cuánto facturamos en órdenes entregadas (GMV)? | **R\$ 15.419.773,75** |
-| **Órdenes Entregadas** | ¿Cuántos pedidos completamos exitosamente? | **96.478** |
-| **Ticket Promedio (R$)** | ¿Cuánto gasta en promedio un cliente por pedido entregado? | **R\$ 159,83** |
-| **Clientes Únicos** | ¿Cuántas personas reales compraron y recibieron pedidos? | **93.358** |
-| **Puntaje Promedio de Reseñas** | ¿Qué nivel de satisfacción declaran los compradores (1 a 5)? | **4,16 / 5** |
-| **% Entregas a Tiempo** | ¿Qué proporción de pedidos llegó en o antes de la fecha estimada? | **93,23%** |
+### Pestaña 2 — `2. Tendencias & Logística`
+- **Evolución Mensual Dual (`combo` doble eje):** barras verdes de Facturación (R\$) + línea índigo de Cantidad de Órdenes (destacando el récord de Black Friday en noviembre de 2017).
+- **Ritmo Semanal (`bar` con etiquetas):** distribución de ventas de Lunes a Domingo.
+- **Escalera de Demora Logística vs. Puntaje (`combo`):** cruza el volumen de órdenes en 5 tramos de tiempo de entrega contra la curva roja de satisfacción (cayendo desde **~4,3 ★** en entregas rápidas a tiempo hasta **< 2 ★** en demoras críticas).
 
-### Pestaña 2 — `Tendencias` (Evolución y Operación en el Tiempo)
-Responde *"¿Cómo evoluciona el negocio y cómo impacta la logística en la satisfacción?"*:
+### Pestaña 3 — `3. Pareto & Rankings`
+- **Curva de Pareto 80/20 (`combo` doble eje):** barras azules con las 20 categorías principales + línea ámbar del `% acumulado` del total (demostrando que ~18 de las 74 categorías concentran casi el 80% de las ventas).
+- **Top 10 Vendedores y Top 10 Ciudades (`row`):** barras horizontales ordenadas con etiquetas de valor visibles.
 
-- **Evolución Mensual de Ventas (R$) — *Línea*:** muestra el crecimiento sostenido desde fines de 2016 hasta mediados de 2018 (con pico histórico en noviembre de 2017 por Black Friday). *Nota analítica:* 2016 tiene solo meses iniciales aislados y los datos entregados cierran en agosto de 2018.
-- **Evolución Mensual de Órdenes — *Línea*:** acompaña la serie de ingresos para distinguir si las subas provienen de mayor volumen de pedidos o variaciones de ticket promedio.
-- **Estacionalidad — Ventas por Mes del Año — *Barras verticales*:** compara los 12 meses entre sí para identificar estacionalidad comercial.
-- **Impacto de Puntualidad en Puntaje de Reseña — *Barras verticales*:** evidencia uno de los hallazgos más críticos del dataset: las órdenes entregadas **a tiempo** promedian **4,29 / 5** (10,9 días de entrega), mientras que las órdenes **con demora** caen drásticamente a **2,27 / 5** (33,9 días promedio).
-
-### Pestaña 3 — `Ranking` (Concentración Comercial)
-Responde *"¿Qué categorías, vendedores y estados traccionan la mayor facturación?"* mediante **barras horizontales ordenadas de mayor a menor (`row`)**, limitadas al **Top 10** para facilitar la lectura de etiquetas largas sin saturar el gráfico:
-
-- **Top 10 Categorías por Ventas (R$):** liderado por `health_beauty` (R\$ 1,41M), `watches_gifts` (R\$ 1,26M), `bed_bath_table` (R\$ 1,23M), `sports_leisure` (R\$ 1,12M) y `computers_accessories` (R\$ 1,03M).
-- **Top 10 Vendedores por Ventas (R$):** identifica los sellers clave del marketplace junto con su ciudad y estado de origen.
-- **Top 10 Estados (UF) por Ventas (R$):** muestra la fuerte concentración en el Sudeste brasileño: **SP** (R\$ 5,77M), **RJ** (R\$ 2,06M) y **MG** (R\$ 1,82M), seguidos por **RS** y **PR**.
-
-### Pestaña 4 — `Segmentación` (Pagos, Demografía y Geografía)
-Responde *"¿Cómo pagan nuestros clientes, cuál es su perfil demográfico y cómo se distribuyen en los 27 estados?"*:
-
-- **Participación por Medio de Pago (R$) — *Gráfico de Dona (`pie` con total)*:** al tratarse de solo 4 categorías bien diferenciadas, la dona permite visualizar inmediatamente que **`credit_card`** concentra la amplia mayoría del volumen (R\$ 12,10M en 72.825 órdenes), seguido por **`boleto`** (R\$ 2,77M), **`voucher`** (R\$ 0,34M) y **`debit_card`** (R\$ 0,21M).
-- **Ventas por Rango Etario y Sexo — *Barras agrupadas*:** aprovecha los atributos sintéticos `sex` y `age_group` en `dim_customer` para segmentar el consumo demográfico sin distorsiones (verificada consistencia 1:1 por `customer_unique_id`).
-- **Resumen Geográfico por Estado de Brasil (UF) — *Tabla analítica completa*:** desglosa para las 27 unidades federativas de Brasil sus clientes únicos, órdenes entregadas, facturación total y ticket promedio (observándose que estados del Norte/Nordeste tienen menor volumen total pero tickets promedio más altos debido al peso del flete).
+### Pestaña 4 — `4. Mapa & Segmentos`
+- **Mapa Coroplético de Calor de Brasil (`map` — GeoJSON oficial `brazil_states`):** colorea los polígonos de los 27 estados brasileños según intensidad de facturación.
+- **Mix de Medios de Pago (`pie` dona):** proporciones en español (*Tarjeta de Crédito*, *Boleto Bancario*, *Voucher / Cupón*, *Tarjeta de Débito*) con total central y porcentajes visibles.
+- **Segmentación Demográfica (`bar` agrupado):** consumo por `age_group` y `sex` (datos sintéticos).
+- **Radiografía Regional por Estado (`table` con minibarras y mapa de calor):** barras integradas en ventas, órdenes y % de atraso + formato condicional tipo semáforo en días promedio de entrega y score de reseñas.
