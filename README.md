@@ -255,7 +255,113 @@ Once `olist_metabase` is up on `http://localhost:4000`, run:
 python scripts/setup_metabase.py
 ```
 
-This script initializes Metabase (using `PGADMIN_DEFAULT_EMAIL` and `PGADMIN_PASSWORD` from `.env`), connects the `Olist DW` database scoped to the `olap` schema, creates 16 validated analytical questions, and builds the 4-tab interactive dashboard (**KPIs**, **Tendencias**, **Ranking**, **Segmentación**) with global filters (**Año**, **Estado (UF)**, **Categoría**). All SQL queries are also documented in `database/olap/03_dashboard_queries.sql`.
+This script initializes Metabase (using `PGADMIN_DEFAULT_EMAIL` and `PGADMIN_PASSWORD` from `.env`), connects the `Olist DW` database scoped to the `olap` schema, creates 17 validated analytical questions, and builds the 4-tab interactive dashboard (**KPIs**, **Tendencias**, **Ranking**, **Segmentación**) with global filters (**Año**, **Estado (UF)**, **Categoría**). All SQL queries are also documented in `database/olap/03_dashboard_queries.sql`.
+
+### 11. Deploy to AWS EC2
+
+The same Docker Compose setup runs on an Amazon EC2 instance. The steps below were validated for this project. Credentials, the public IP and the dashboard link are **not** stored in this repository: they are delivered separately.
+
+#### 11.1 Create the EC2 instance
+
+| Setting | Value |
+| --- | --- |
+| AMI | Amazon Linux 2023 |
+| Instance type | `t3.small` (2 GB RAM, the minimum Metabase needs) |
+| Storage | 20 GiB gp3 |
+| Key pair | New RSA `.pem` key (keep it private, never commit it) |
+| Network | Default VPC, auto-assign public IP enabled |
+
+Security Group inbound rules:
+
+| Port | Source | Purpose |
+| --- | --- | --- |
+| 22 (SSH) | My IP only | Administration |
+| 4000 (TCP) | Anywhere | Metabase |
+| 5050 (TCP) | Anywhere | pgAdmin |
+
+Do **not** open port `5433`: PostgreSQL stays reachable only through the internal Docker network. The services use plain HTTP, so open them with `http://`, not `https://`.
+
+#### 11.2 Install Git, Docker and Docker Compose
+
+Connect with `ssh -i <your-key>.pem ec2-user@<EC2_PUBLIC_IP>` and run:
+
+```bash
+sudo dnf update -y
+sudo dnf install git docker python3 -y
+sudo systemctl enable --now docker
+sudo usermod -aG docker ec2-user
+sudo mkdir -p /usr/local/lib/docker/cli-plugins
+sudo curl -SL https://github.com/docker/compose/releases/latest/download/docker-compose-linux-x86_64 \
+  -o /usr/local/lib/docker/cli-plugins/docker-compose
+sudo chmod +x /usr/local/lib/docker/cli-plugins/docker-compose
+```
+
+Log out and back in so the `docker` group applies, then check `git --version`, `docker --version` and `docker compose version`.
+
+#### 11.3 Clone the project, add swap and start the services
+
+```bash
+git clone https://github.com/claudiaortiz1311/olist-data-warehouse.git
+cd olist-data-warehouse
+cp .env.sample .env
+nano .env
+```
+
+Replace every password in `.env` with long, unique, alphanumeric values (the instance is exposed to the internet). Then add swap, because 2 GB of RAM is tight for three services, and start the stack:
+
+```bash
+sudo fallocate -l 2G /swapfile
+sudo chmod 600 /swapfile
+sudo mkswap /swapfile
+sudo swapon /swapfile
+docker compose up -d
+docker ps
+```
+
+`docker ps` should list `olist_postgres` (healthy), `olist_pgadmin` and `olist_metabase`.
+
+#### 11.4 Load the database
+
+The raw CSV files are not in Git, so the database is moved as a compressed backup. On the local machine, with the OLAP model already built and validated, create the dump (do not use shell redirection `>` in Windows PowerShell, it corrupts binary files):
+
+```bash
+docker exec olist_postgres pg_dump -U olist_user -Fc -f /tmp/olist_dw.dump olist_dw
+docker cp olist_postgres:/tmp/olist_dw.dump .
+scp -i <your-key>.pem olist_dw.dump ec2-user@<EC2_PUBLIC_IP>:~/
+```
+
+On the EC2 instance, restore it:
+
+```bash
+docker cp ~/olist_dw.dump olist_postgres:/tmp/olist_dw.dump
+docker exec olist_postgres pg_restore -U olist_user -d olist_dw --no-owner /tmp/olist_dw.dump
+docker exec olist_postgres psql -U olist_user -d olist_dw -c "SELECT COUNT(*) FROM olap.fact_orders;"
+```
+
+The last query must return `99441`. The `.dump` file must never be committed to Git.
+
+Alternative: copy the nine CSV files to `datasets/raw/` with `scp` and run steps 7 to 9 on the instance.
+
+#### 11.5 Provision the dashboard
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install python-dotenv
+python scripts/setup_metabase.py
+```
+
+The script creates the Metabase admin account (`PGADMIN_DEFAULT_EMAIL` and `PGADMIN_PASSWORD` from `.env`), connects the database and builds the dashboard. It prints a `localhost` URL: on the instance the dashboard is available at `http://<EC2_PUBLIC_IP>:4000/dashboard/2`.
+
+#### 11.6 Read-only user for viewers
+
+To share the dashboard without letting viewers modify the charts, create a second Metabase user from **Admin settings > People**: keep it only in the **All Users** group (not Administrators) and give that group **View** (not Curate) access to the `Olist TP Final` collection from **Admin settings > Permissions**. Do not publish these credentials in this repository.
+
+#### 11.7 Operation notes
+
+- Without an Elastic IP, the public IP changes every time the instance is restarted. Update the dashboard link when that happens.
+- Keep the instance running while the project is being evaluated, and stop or terminate it afterwards to avoid charges.
+- Never commit `.env`, the `.pem` key, database dumps, or the dashboard credentials.
 
 ## Documentation
 
@@ -276,7 +382,7 @@ This script initializes Metabase (using `PGADMIN_DEFAULT_EMAIL` and `PGADMIN_PAS
 - [x] ETL & BI provisioning scripts developed (`load_oltp.py`, `build_olap.py`, `setup_metabase.py`).
 - [x] Metabase 4-tab dashboard and analytical SQL queries created.
 - [x] Data model and dashboard design documentation (`docs/`).
-- [ ] AWS deployment.
+- [x] AWS deployment (EC2 + Docker Compose, see section 11).
 
 ## Data Source and License
 
