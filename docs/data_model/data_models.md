@@ -195,10 +195,13 @@ erDiagram
 1. **Separación por granularidad (`fact_order_items` vs. `fact_orders`):**
    - `price` y `freight_value` en Olist vienen registrados por línea de pedido (`112.650` filas) → viven en `fact_order_items`.
    - Los pagos (`payments`) y las reseñas (`reviews`) corresponden al **pedido completo** (`99.441` filas). Si se copiaran en `fact_order_items`, todo pedido con 2 o más ítems duplicaría o triplicaría el monto pagado al hacer `SUM(payment_total)` y distorsionaría el promedio de `review_score`. Por eso se consolidan a grano 1 fila = 1 pedido en `fact_orders`.
-2. **Desnormalización de categorías (`dim_product`):**
-   - Une `oltp.products` y `oltp.category_translation` en una sola tabla, aplicando `COALESCE(product_category_name_english, product_category_name, 'sin_categoria')` para conservar tanto las 2 categorías sin traducción al inglés (`pc_gamer` y `portateis_cozinha_e_preparadores_de_alimentos`) como los `610` productos sin categoría que registran ventas reales, y precalcula `volume_cm3`.
+2. **Desnormalización de categorías y etiquetas legibles (`dim_product`):**
+   - Une `oltp.products` y `oltp.category_translation` en una sola tabla, aplicando `COALESCE(product_category_name_english, product_category_name, 'sin_categoria')` para conservar tanto las 2 categorías sin traducción al inglés (`pc_gamer` y `portateis_cozinha_e_preparadores_de_alimentos`) como los `610` productos sin categoría que registran ventas reales, genera `category_name` formateada sin guiones bajos (`INITCAP(REPLACE(..., '_', ' '))`) para filtros desplegables de BI, y precalcula `volume_cm3`.
 3. **Cálculo preciso de puntualidad (`is_late`) y medio de pago principal (`payment_type`):**
    - En `oltp.orders`, `order_estimated_delivery_date` tiene hora `00:00:00`. Comparar `TIMESTAMP > TIMESTAMP` marcaba erróneamente como atrasados **1.292 pedidos** entregados durante el mismo día estimado. En `fact_orders` se compara a nivel calendario (`::date > ::date`).
    - Para los **2.246 pedidos** con pagos combinados (p. ej. tarjeta + voucher), `fact_orders` selecciona el `payment_type` de mayor importe abonado mediante `ARRAY_AGG(payment_type ORDER BY payment_value DESC, payment_sequential ASC)[1]` en lugar de orden alfabético.
-4. **Enriquecimiento demográfico (`dim_customer`):**
-   - Conserva `customer_unique_id` para métricas de clientes únicos (`COUNT(DISTINCT customer_unique_id)`) y precalcula `age` y `age_group` (`18-25`, `26-35`, `36-45`, `46-60`, `60+`) al cierre del dataset (2018).
+4. **Enriquecimiento geográfico y demográfico (`dim_customer`):**
+   - Normaliza `city` (`INITCAP`), mapea las 27 siglas UF a su etiqueta completa `state_name` (`SP - São Paulo`, `RJ - Rio de Janeiro`, etc.) e incorpora coordenadas promedio por código postal (`lat`, `lng`) agregadas desde `oltp.geolocation`.
+   - Conserva `customer_unique_id` para métricas de clientes únicos (`COUNT(DISTINCT customer_unique_id)`) y precalcula `age` y `age_group` (`18-25`, `26-35`, `36-45`, `46-60`, `60+`) al cierre del dataset (`2018-12-31`).
+5. **Integridad referencial, indexación analítica y reconciliación automática:**
+   - Declara claves primarias y foráneas tras los CTAS para habilitar la navegación relacional en pgAdmin y los *Field Filters* en Metabase, crea 8 índices B-tree (`idx_foi_*`, `idx_fo_*`) sobre claves foráneas y `order_status`, y valida automáticamente mediante `scripts/build_olap.py` y `database/olap/02_validate_olap.sql` cero discrepancias monetarias/de conteos contra `oltp` y cero claves huérfanas.

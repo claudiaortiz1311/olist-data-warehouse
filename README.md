@@ -52,12 +52,11 @@ olist-data-warehouse/
 ├── datasets/
 │   └── raw/           # Raw CSV files (not tracked by Git)
 ├── docs/
-│   ├── architecture/
-│   ├── dashboard/
-│   ├── data_model/
-│   └── report/
-├── notes/             # Technical notes and development references
-├── scripts/           # Python data loading scripts
+│   ├── architecture/  # End-to-end architecture and AWS EC2 deployment guide
+│   ├── dashboard/     # Metabase Dashboard 2.0 design, filters, and KPIs
+│   ├── data_model/    # OLTP and OLAP ERDs and denormalization criteria
+│   └── report/        # Final Bootcamp report (Informe TP Final)
+├── scripts/           # Python ETL, OLAP validation, and Metabase provisioning scripts
 ├── notebooks/         # Data exploration and profiling notebooks
 ├── .env.sample        # Environment variable template
 ├── .gitignore
@@ -181,7 +180,7 @@ Open the pgAdmin Query Tool and execute:
 database/oltp/01_create_oltp.sql
 ```
 
-This script creates the normalized OLTP schema and its relational constraints.
+This script creates the normalized OLTP schema and its relational constraints. *(Note: `scripts/load_oltp.py` also executes `01_create_oltp.sql` automatically using `IF NOT EXISTS` before importing the CSVs).*
 
 ### 7. Set up the Python environment
 
@@ -241,8 +240,8 @@ The script creates the `olap` schema with a star/constellation schema (two fact 
 | `olap.fact_order_items` | One product within an order | Sales metrics: price, freight and total |
 | `olap.fact_orders` | One order | Payments (primary method by amount), review score, delivery days and date-based late delivery flag |
 | `olap.dim_date` | One day with purchases | Year, quarter, month and weekday |
-| `olap.dim_customer` | One customer per order | City, state, unique person ID, and synthetic sex, birth date, age and age group |
-| `olap.dim_product` | One product | Category (translated with fallback), weight and volume |
+| `olap.dim_customer` | One customer per order | City, state, full state label (`state_name`), average postal coordinates (`lat`, `lng`), unique person ID, and synthetic sex, birth date, age and age group |
+| `olap.dim_product` | One product | Category (translated with fallback), clean display label (`category_name`), weight and volume |
 | `olap.dim_seller` | One seller | City and state |
 
 Payments and reviews are kept in `fact_orders` because they are recorded per order; joining them with order items would duplicate values.
@@ -255,7 +254,7 @@ Once `olist_metabase` is up on `http://localhost:4000`, run:
 python scripts/setup_metabase.py
 ```
 
-This script initializes Metabase (using `PGADMIN_DEFAULT_EMAIL` and `PGADMIN_PASSWORD` from `.env`), connects the `Olist DW` database scoped to the `olap` schema, creates 17 validated analytical questions, and builds the 4-tab interactive dashboard (**KPIs**, **Tendencias**, **Ranking**, **Segmentación**) with global filters (**Año**, **Estado (UF)**, **Categoría**). All SQL queries are also documented in `database/olap/03_dashboard_queries.sql`.
+This script initializes Metabase (using `PGADMIN_DEFAULT_EMAIL` and `PGADMIN_PASSWORD` from `.env`), connects the `Olist DW` database scoped to the `olap` schema, registers the custom GeoJSON map of Brazil's 27 states, creates 17 validated analytical questions, and builds the 4-tab interactive dashboard (**1. Resumen & Salud**, **2. Tendencias & Logística**, **3. Pareto & Rankings**, **4. Mapa & Segmentos**) with 4 native dropdown *Field Filters* (**Fecha de Compra**, **Año**, **Estado (UF)**, **Categoría**). All SQL queries are also documented in `database/olap/03_dashboard_queries.sql`.
 
 ### 11. Deploy to AWS EC2
 
@@ -365,8 +364,11 @@ To share the dashboard without letting viewers modify the charts, create a secon
 
 ## Documentation
 
-- **Data Models (OLTP & OLAP ERDs):** `docs/data_model/data_models.md`
-- **Dashboard Design & KPIs:** `docs/dashboard/dashboard_design.md`
+- **Final Project Report (Informe TP Final):** [`docs/report/informe_tp_final.md`](docs/report/informe_tp_final.md)
+- **Solution Architecture & AWS Deployment:** [`docs/architecture/architecture.md`](docs/architecture/architecture.md)
+- **Data Models (OLTP & OLAP ERDs):** [`docs/data_model/data_models.md`](docs/data_model/data_models.md)
+- **Dashboard Design & KPIs (v2.0):** [`docs/dashboard/dashboard_design.md`](docs/dashboard/dashboard_design.md)
+- **Raw Dataset & Synthetic Attributes Guide:** [`datasets/raw/README.md`](datasets/raw/README.md)
 
 ## Current Project Status
 
